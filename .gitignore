@@ -2,7 +2,6 @@
 target/
 
 # Cargo
-Cargo.lock
 
 # Python
 .venv/
@@ -20,3 +19,6 @@ assets/cache/
 
 # Generated data
 simulation/restart/
+
+# Local quarantine for removed legacy files (safe to delete manually)
+archive/
