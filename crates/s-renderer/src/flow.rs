@@ -1,5 +1,5 @@
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct FlowVertex {
     pub position: [f32; 3],
     pub color: [f32; 3],

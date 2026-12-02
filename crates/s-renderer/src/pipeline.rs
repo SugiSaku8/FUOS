@@ -18,6 +18,24 @@ impl RenderPipeline {
 
         shader: &wgpu::ShaderModule,
     ) -> Result<Self> {
+        Self::with_extra_layouts(device, format, depth_format, vertex_layouts, shader, &[])
+    }
+
+    /// 追加のバインドグループレイアウト（group 1 以降）付きで生成する。
+    /// 地形の深度カラー用スタイルユニフォームなどで使う。
+    pub fn with_extra_layouts(
+        device: &wgpu::Device,
+
+        format: wgpu::TextureFormat,
+
+        depth_format: Option<wgpu::TextureFormat>,
+
+        vertex_layouts: &[wgpu::VertexBufferLayout<'static>],
+
+        shader: &wgpu::ShaderModule,
+
+        extra_layouts: &[&wgpu::BindGroupLayout],
+    ) -> Result<Self> {
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("camera_bind_group_layout"),
 
@@ -43,10 +61,13 @@ impl RenderPipeline {
             }],
         });
 
+        let mut bind_group_layouts: Vec<&wgpu::BindGroupLayout> = vec![&camera_layout];
+        bind_group_layouts.extend_from_slice(extra_layouts);
+
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sos_pipeline_layout"),
 
-            bind_group_layouts: &[&camera_layout],
+            bind_group_layouts: &bind_group_layouts,
 
             push_constant_ranges: &[],
         });

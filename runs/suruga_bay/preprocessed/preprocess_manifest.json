@@ -5,8 +5,8 @@
     35,
     24
   ],
-  "sos_cache_signature": "782bf17fc48fd193",
-  "source_ocean": "/Users/sugisaku/Developer/Suruga-Wan/data/raw/hycom_kuroshio_transport.nc",
-  "source_terrain": "/Users/sugisaku/Developer/Suruga-Wan/data/raw/gebco_2026_n35.9_s33.2_w137.5_e139.4.nc",
+  "sos_cache_signature": "a78d904e3d30eac9",
+  "source_ocean": "/Users/sugisaku/Downloads/SOS_flow_motion_recovery/data/raw/hycom_kuroshio_transport.nc",
+  "source_terrain": "/Users/sugisaku/Downloads/SOS_flow_motion_recovery/data/raw/gebco_2026_n35.9_s33.2_w137.5_e139.4.nc",
   "variables": "Rust native NetCDF reader"
 }

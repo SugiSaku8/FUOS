@@ -36,6 +36,12 @@ pub struct SimulationEngine {
     field: OceanField,
     terrain: TerrainData,
     depths: Vec<f32>,
+    /// Per-depth-layer depths and per-cell seabed elevation for scalar transport.
+    /// Terrain and model coordinates are fixed for a run, so the expensive
+    /// terrain nearest-neighbour lookup is done once here instead of per cell
+    /// per step (which previously dominated the CPU scalar-transport cost).
+    scalar_depths: Vec<f32>,
+    scalar_seabed: Vec<f32>,
     step: u64,
     time_seconds: f64,
     finished: bool,
@@ -55,19 +61,21 @@ impl SimulationEngine {
         let latitude = initial_field.coordinates().latitude().to_vec();
         let (context, solver, cpu_solver) = if config.simulation.use_metal {
             let context = Arc::new(MetalContext::new());
-            let solver = OceanSolver::new_with_initial_boundary(
+            let mut solver = OceanSolver::new_with_initial_boundary(
                 context.clone(), config.simulation.kuroshio_inflow, initial_field.velocity(), &latitude, &wet_mask,
                 config.simulation.horizontal_viscosity_m2_s,
                 config.simulation.vertical_viscosity_m2_s,
                 config.simulation.bottom_drag_coefficient,
             );
+            solver.set_pressure_sweeps(config.simulation.pressure_max_sweeps);
             (Some(context), Some(solver), None)
         } else {
-            let solver = s_cpu::CpuOceanSolver::new(
+            let mut solver = s_cpu::CpuOceanSolver::new(
                 &initial_field, config.simulation.horizontal_viscosity_m2_s,
                 config.simulation.vertical_viscosity_m2_s,
                 config.simulation.bottom_drag_coefficient, config.simulation.kuroshio_inflow,
             );
+            solver.set_pressure_solver(config.simulation.pressure_max_sweeps, config.simulation.pressure_tolerance);
             (None, None, Some(solver))
         };
         let mut step = 0_u64;
@@ -98,6 +106,7 @@ impl SimulationEngine {
             }
         }
 
+        let (scalar_depths, scalar_seabed) = build_scalar_seabed(&field, &bundle.terrain);
         let state = match context.as_ref() {
             Some(context) => Some(GpuOceanState::from_ocean(context, &field)),
             None => None,
@@ -114,6 +123,8 @@ impl SimulationEngine {
             field,
             terrain: bundle.terrain,
             depths: bundle.depths,
+            scalar_depths,
+            scalar_seabed,
             step,
             time_seconds,
             finished: false,
@@ -207,7 +218,7 @@ impl SimulationEngine {
         }
         if self.step > 0 && self.step % 1000 == 0 {
             println!(
-                "simulation: step={}, t={:.2}/{:.2}s | T={:.3}..{:.3}°C | S={:.3}..{:.3} PSU",
+                "simulation: step={}, t={:.2}/{:.2}s | T={:.3}..{:.3}°C | S={:.3}..{:.3} PSU | divRMS={:.2e} 1/s",
                 self.step,
                 self.time_seconds,
                 self.config.simulation.duration_seconds,
@@ -215,6 +226,7 @@ impl SimulationEngine {
                 self.field.temperature().max().unwrap_or(0.0),
                 self.field.salinity().min().unwrap_or(0.0),
                 self.field.salinity().max().unwrap_or(0.0),
+                interior_divergence_rms(&self.field),
             );
         }
         Ok(())
@@ -252,13 +264,11 @@ impl SimulationEngine {
         let dx = spacing[3].max(1.0e-3);
         let dy = spacing[2].max(1.0e-3);
         let dz = spacing[1].max(1.0e-3);
-        let coords = self.field.coordinates().clone();
-        let terrain = self.terrain.clone();
         let diffusivity = self.config.simulation.scalar_diffusivity_m2_s;
         let temp = self.field.temperature().field().as_slice().to_vec();
         let salt = self.field.salinity().field().as_slice().to_vec();
-        let next_temp = transport_scalar(&temp, &u, &v, &w, nx, ny, nz, dx, dy, dz, dt, diffusivity, &coords, &terrain);
-        let next_salt = transport_scalar(&salt, &u, &v, &w, nx, ny, nz, dx, dy, dz, dt, diffusivity, &coords, &terrain);
+        let next_temp = transport_scalar(&temp, &u, &v, &w, nx, ny, nz, dx, dy, dz, dt, diffusivity, &self.scalar_depths, &self.scalar_seabed);
+        let next_salt = transport_scalar(&salt, &u, &v, &w, nx, ny, nz, dx, dy, dz, dt, diffusivity, &self.scalar_depths, &self.scalar_seabed);
         self.field.temperature_mut().field_mut().as_mut_slice().copy_from_slice(&next_temp);
         self.field.salinity_mut().field_mut().as_mut_slice().copy_from_slice(&next_salt);
     }
@@ -315,6 +325,42 @@ impl SimulationEngine {
     }
 }
 
+/// RMS of the interior divergence of the current velocity field (1/s).
+///
+/// A smaller value means the pressure projection left the flow more nearly
+/// incompressible. This is a read-only accuracy diagnostic; it does not modify
+/// the field. Land cells (T=S=0) are skipped, matching the solver's divergence
+/// operator.
+fn interior_divergence_rms(field: &OceanField) -> f64 {
+    let velocity = field.velocity();
+    let shape = velocity.shape();
+    let (nz, ny, nx) = (shape[0], shape[1], shape[2]);
+    if nx < 3 || ny < 3 || nz < 3 { return 0.0; }
+    let spacing = velocity.spacing();
+    let dx = spacing[3].abs().max(1.0e-6) as f64;
+    let dy = spacing[2].abs().max(1.0e-6) as f64;
+    let dz = spacing[1].abs().max(1.0e-6) as f64;
+    let u = velocity.u().time_slice(0).unwrap_or(&[]);
+    let v = velocity.v().time_slice(0).unwrap_or(&[]);
+    let w = velocity.w().time_slice(0).unwrap_or(&[]);
+    let t = field.temperature().field().as_slice();
+    let s = field.salinity().field().as_slice();
+    let plane = nx * ny;
+    let mut sum = 0.0_f64;
+    let mut count = 0_usize;
+    for z in 1..nz - 1 { for y in 1..ny - 1 { for x in 1..nx - 1 {
+        let i = z * plane + y * nx + x;
+        if i >= u.len() || i >= t.len() { continue; }
+        if t[i] == 0.0 && s[i] == 0.0 { continue; }
+        let d = (u[i] as f64 - u[i - 1] as f64) / dx
+            + (v[i] as f64 - v[i - nx] as f64) / dy
+            - (w[i] as f64 - w[i - plane] as f64) / dz;
+        sum += d * d;
+        count += 1;
+    }}}
+    if count == 0 { 0.0 } else { (sum / count as f64).sqrt() }
+}
+
 /// Estimate the advective CFL number on the current model grid.
 fn estimate_advection_cfl(field: &OceanField, dt: f32) -> f32 {
     let velocity = field.velocity();
@@ -337,7 +383,7 @@ fn transport_scalar(
     old: &[f32], u: &[f32], v: &[f32], w: &[f32],
     nx: usize, ny: usize, nz: usize,
     dx: f32, dy: f32, dz: f32, dt: f32, diffusivity: f32,
-    coords: &s_field::Coordinates, terrain: &TerrainData,
+    depths: &[f32], seabed: &[f32],
 ) -> Vec<f32> {
     if nx < 2 || ny < 2 || nz == 0 || old.is_empty() { return old.to_vec(); }
     let inv_h2 = 1.0/(dx*dx) + 1.0/(dy*dy) + 1.0/(dz*dz);
@@ -354,9 +400,9 @@ fn transport_scalar(
     } else { 0.0 };
     let mut current = old.to_vec();
     for _ in 0..substeps {
-        let rhs0 = scalar_rhs(&current,u,v,w,nx,ny,nz,dx,dy,dz,sub_dt,stable_diffusivity,coords,terrain);
+        let rhs0 = scalar_rhs(&current,u,v,w,nx,ny,nz,dx,dy,dz,sub_dt,stable_diffusivity,depths,seabed);
         let predictor = current.iter().zip(&rhs0).map(|(q,r)| q+sub_dt*r).collect::<Vec<_>>();
-        let rhs1 = scalar_rhs(&predictor,u,v,w,nx,ny,nz,dx,dy,dz,sub_dt,stable_diffusivity,coords,terrain);
+        let rhs1 = scalar_rhs(&predictor,u,v,w,nx,ny,nz,dx,dy,dz,sub_dt,stable_diffusivity,depths,seabed);
         current = current.iter().zip(rhs0.iter().zip(&rhs1)).map(|(q,(a,b))| {
             let value=q+0.5*sub_dt*(a+b); if value.is_finite(){value}else{*q}
         }).collect();
@@ -368,20 +414,16 @@ fn scalar_rhs(
     q: &[f32], u: &[f32], v: &[f32], w: &[f32],
     nx: usize, ny: usize, nz: usize,
     dx: f32, dy: f32, dz: f32, _dt: f32, diffusivity: f32,
-    coords: &s_field::Coordinates, terrain: &TerrainData,
+    depths: &[f32], seabed: &[f32],
 ) -> Vec<f32> {
     let plane = nx * ny;
     let mut rhs = vec![0.0_f32; q.len()];
     for z in 0..nz {
-        let depth = coords.depth().get(z).copied().unwrap_or(z as f32 * dz);
+        let depth = depths.get(z).copied().unwrap_or(z as f32 * dz);
         for y in 0..ny {
-            let lat = coords.latitude_at(y).unwrap_or(0.0) as f32;
-            let ty = nearest_index(&terrain.latitude, lat).min(terrain.height - 1);
             for x in 0..nx {
-                let lon = coords.longitude_at(x).unwrap_or(0.0) as f32;
-                let tx = nearest_index(&terrain.longitude, lon).min(terrain.width - 1);
-                let seabed = terrain.bathymetry[ty * terrain.width + tx];
                 let i = z * plane + y * nx + x;
+                let seabed = seabed[i];
                 if seabed >= 0.0 || depth > -seabed || !q[i].is_finite() { continue; }
 
                 let xl = if x > 0 { i - 1 } else { i };
@@ -468,36 +510,64 @@ fn nearest_index(values: &[f32], value: f32) -> usize {
         .map(|(i, _)| i).unwrap_or(0)
 }
 
+/// Precompute the per-cell seabed elevation used by scalar transport.
+///
+/// The terrain (GEBCO) and model coordinates are fixed for a run, so the
+/// nearest-neighbour terrain lookup is performed once per axis here rather
+/// than inside the per-cell hot loop on every timestep. Returns the depth
+/// axis (one value per layer) and a `[depth][lat][lon]` seabed array.
+fn build_scalar_seabed(field: &OceanField, terrain: &TerrainData) -> (Vec<f32>, Vec<f32>) {
+    let shape = field.velocity().grid().size();
+    let nx = shape[3];
+    let ny = shape[2];
+    let nz = shape[1];
+    let coords = field.coordinates();
+    let depths = coords.depth().to_vec();
+    let plane = nx * ny;
+    let mut seabed = vec![0.0_f32; plane * nz];
+    if terrain.width == 0 || terrain.height == 0 || terrain.bathymetry.is_empty() {
+        return (depths, seabed);
+    }
+    let tx_map: Vec<usize> = (0..nx)
+        .map(|x| {
+            let lon = coords.longitude_at(x).unwrap_or(0.0) as f32;
+            nearest_index(&terrain.longitude, lon).min(terrain.width - 1)
+        })
+        .collect();
+    let ty_map: Vec<usize> = (0..ny)
+        .map(|y| {
+            let lat = coords.latitude_at(y).unwrap_or(0.0) as f32;
+            nearest_index(&terrain.latitude, lat).min(terrain.height - 1)
+        })
+        .collect();
+    for z in 0..nz {
+        for y in 0..ny {
+            let ty = ty_map[y];
+            for x in 0..nx {
+                let tx = tx_map[x];
+                seabed[z * plane + y * nx + x] = terrain.bathymetry[ty * terrain.width + tx];
+            }
+        }
+    }
+    (depths, seabed)
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use s_field::Grid4D;
 
     #[test]
     fn constant_scalar_is_preserved_by_advection() {
-        let grid = Grid4D::new([1, 2, 2, 2], [1.0, 1.0, 1.0, 1.0]);
-        let coordinates = s_field::Coordinates::new(
-            grid,
-            vec![0.0, 1.0],
-            vec![0.0, 1.0],
-            vec![0.0, 1.0],
-            vec![0.0],
-        );
-        let terrain = TerrainData {
-            longitude: vec![0.0, 1.0],
-            latitude: vec![0.0, 1.0],
-            bathymetry: vec![-100.0; 4],
-            width: 2,
-            height: 2,
-        };
         let old = vec![12.5; 8];
         let u = vec![0.2; 8];
         let v = vec![-0.1; 8];
         let w = vec![0.0; 8];
+        let depths = vec![0.0_f32, 1.0];
+        let seabed = vec![-100.0_f32; 8];
         let result = transport_scalar(
             &old, &u, &v, &w, 2, 2, 2, 1.0, 1.0, 1.0, 0.1, 0.0,
-            &coordinates, &terrain,
+            &depths, &seabed,
         );
         assert!(result.iter().all(|value| (*value - 12.5).abs() < 1.0e-6));
     }

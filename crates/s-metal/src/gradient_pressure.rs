@@ -116,9 +116,7 @@ impl GradientPressureOperator {
 
         encoder.end_encoding();
 
-        command_buffer.commit();
-
-        command_buffer.wait_until_completed();
+        context.submit(&command_buffer);
 
         output
     }

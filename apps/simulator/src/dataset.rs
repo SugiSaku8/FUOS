@@ -73,8 +73,14 @@ pub fn load_existing_sof(config: &Config) -> Result<DatasetBundle> {
     println!("SOFからシミュレーション入力を読み込みます: {}", input_package_path.display());
     let package = SofPackageReader::open(&input_package_path)
         .context("SOFパッケージを開けません")?;
-    let field = package.read_initial()
+    let mut field = package.read_initial()
         .context("SOFの initial.snc を読み込めません")?;
+    // `simulate` reads an existing SOF directly, so sanitize legacy packages here too.
+    // HYCOM's finite -30000 fill marker must never reach the solver/CFL estimator.
+    let removed_missing = sanitize_missing_ocean_cells(&mut field);
+    if removed_missing > 0 {
+        println!("      HYCOM欠損セルを無効化: {removed_missing} cells (u/v/w/T/S)");
+    }
     let depths = field.coordinates().depth().to_vec();
     ensure!(!depths.is_empty(), "SOFの初期場に深度座標がありません");
 
@@ -86,6 +92,7 @@ pub fn load_existing_sof(config: &Config) -> Result<DatasetBundle> {
 
     println!("SOF読み込み完了: grid={}×{}×{} (lon × lat × depth)",
         field.velocity().grid().width(), field.velocity().grid().height(), depths.len());
+    report_surface_flow_regime(&field);
     Ok(DatasetBundle { terrain, field, depths })
 }
 
@@ -112,11 +119,11 @@ pub fn build_from_validated(config: &Config) -> Result<DatasetBundle> {
     let source_plane = source_width * source_height;
     let source_count = source_plane * source_coordinates.depth.len();
     // Missing fields are explicit initial defaults, not recovered observations.
-    let source_u = source.velocity_u.unwrap_or_else(|| { println!("      注意: 速度データなし。u=0 m/s で初期化します。"); vec![0.0; source_count] });
-    let source_v = source.velocity_v.unwrap_or_else(|| { println!("      注意: 速度データなし。v=0 m/s で初期化します。"); vec![0.0; source_count] });
-    let source_w = source.velocity_w.unwrap_or_else(|| { println!("      注意: 鉛直流速 w がありません。w=0 m/s で初期化します（観測値ではありません）。"); vec![0.0; source_count] });
-    let source_t = source.temperature.unwrap_or_else(|| { println!("      注意: 水温データなし。初期値15°Cで初期化します（観測値ではありません）。"); vec![15.0; source_count] });
-    let source_s = source.salinity.unwrap_or_else(|| { println!("      注意: 塩分データなし。初期値35 PSUで初期化します（観測値ではありません）。"); vec![35.0; source_count] });
+    let mut source_u = source.velocity_u.unwrap_or_else(|| { println!("      注意: 速度データなし。u=0 m/s で初期化します。"); vec![0.0; source_count] });
+    let mut source_v = source.velocity_v.unwrap_or_else(|| { println!("      注意: 速度データなし。v=0 m/s で初期化します。"); vec![0.0; source_count] });
+    let mut source_w = source.velocity_w.unwrap_or_else(|| { println!("      注意: 鉛直流速 w がありません。w=0 m/s で初期化します（観測値ではありません）。"); vec![0.0; source_count] });
+    let mut source_t = source.temperature.unwrap_or_else(|| { println!("      注意: 水温データなし。初期値15°Cで初期化します（観測値ではありません）。"); vec![15.0; source_count] });
+    let mut source_s = source.salinity.unwrap_or_else(|| { println!("      注意: 塩分データなし。初期値35 PSUで初期化します（観測値ではありません）。"); vec![35.0; source_count] });
     for (name, values) in [
         ("u", &source_u), ("v", &source_v), ("w", &source_w),
         ("temperature", &source_t), ("salinity", &source_s),
@@ -124,6 +131,17 @@ pub fn build_from_validated(config: &Config) -> Result<DatasetBundle> {
         ensure!(values.len() == source_count,
             "{} データの要素数が不正です: {} != {} (depth={} × lat={} × lon={})",
             name, values.len(), source_count, source_coordinates.depth.len(), source_height, source_width);
+    }
+
+    // HYCOM packed fill values (typically -30000) are finite, so ordinary
+    // NaN/Infinity checks do not catch them. Mark the entire source cell dry
+    // before vertical interpolation; otherwise -30000 contaminates adjacent
+    // layers and produces enormous, non-physical CFL numbers.
+    let sanitized_source_cells = sanitize_source_cells(
+        &mut source_u, &mut source_v, &mut source_w, &mut source_t, &mut source_s,
+    );
+    if sanitized_source_cells > 0 {
+        println!("      HYCOM欠損セルを無効化: {sanitized_source_cells} / {source_count}");
     }
 
     let generated_grid = GridBuilder::build(&terrain, &source_coordinates, config.grid.depth_interval_m)?;
@@ -350,6 +368,181 @@ fn read_f32(path: &Path) -> Result<Vec<f32>> {
     Ok(values)
 }
 
+/// Treat finite packed fill markers and physically impossible sentinel values as missing.
+#[inline]
+fn is_missing_hycom_value(value: f32) -> bool {
+    !value.is_finite() || value.abs() >= 1_000.0
+}
+
+fn sanitize_source_cells(
+    u: &mut [f32], v: &mut [f32], w: &mut [f32], t: &mut [f32], s: &mut [f32],
+) -> usize {
+    let count = u.len().min(v.len()).min(w.len()).min(t.len()).min(s.len());
+    let mut removed = 0;
+    for i in 0..count {
+        // Sanitize each variable independently. A missing temperature value must
+        // not erase otherwise-valid velocity components (and vice versa).
+        let mut cell_changed = false;
+        for value in [&mut u[i], &mut v[i], &mut w[i], &mut t[i], &mut s[i]] {
+            if is_missing_hycom_value(*value) {
+                *value = 0.0;
+                cell_changed = true;
+            }
+        }
+        if cell_changed {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Sanitize already-created SOF initial states as well as newly generated inputs.
+/// This is needed because `simulate` loads `input.sof` without rerunning NetCDF preprocessing.
+fn sanitize_missing_ocean_cells(field: &mut OceanField) -> usize {
+    let mut u = field.velocity().u().as_slice().to_vec();
+    let mut v = field.velocity().v().as_slice().to_vec();
+    let mut w = field.velocity().w().as_slice().to_vec();
+    let mut t = field.temperature().field().as_slice().to_vec();
+    let mut s = field.salinity().field().as_slice().to_vec();
+    let removed = sanitize_source_cells(&mut u, &mut v, &mut w, &mut t, &mut s);
+    if removed > 0 {
+        field.velocity_mut().u_mut().replace(u);
+        field.velocity_mut().v_mut().replace(v);
+        field.velocity_mut().w_mut().replace(w);
+        field.temperature_mut().field_mut().as_mut_slice().copy_from_slice(&t);
+        field.salinity_mut().field_mut().as_mut_slice().copy_from_slice(&s);
+    }
+    removed
+}
+
+/// Read-only diagnostic of the surface flow regime in the loaded snapshot.
+///
+/// The HYCOM GLBy0.08/expt_93.0 archive (through 2024-09) lies entirely inside
+/// the 2017–2025 Kuroshio large-meander period, so a westward mean flow south
+/// of Suruga Bay is the data-faithful recirculation, not a sign error. This
+/// report only prints what the initial state contains; it never modifies it.
+fn report_surface_flow_regime(field: &OceanField) {
+    let velocity = field.velocity();
+    let grid = *velocity.grid();
+    let coordinates = field.coordinates();
+    let Some(summary) = summarize_surface_flow(
+        velocity.u().as_slice(),
+        velocity.v().as_slice(),
+        grid.width(),
+        grid.height(),
+        coordinates.latitude(),
+        coordinates.longitude(),
+    ) else {
+        return;
+    };
+    if summary.active_cells == 0 && summary.max_speed <= 0.0 {
+        println!("[流向レジーム] 表層に有効な流れがありません（全セルがマスク済みまたは停滞）。");
+        return;
+    }
+    if summary.active_cells > 0 {
+        println!(
+            "[流向レジーム] 南側帯 lat {:.2}..{:.2}: 平均 u={:+.3} m/s, v={:+.3} m/s (有効{}セル) → {}",
+            summary.band_lat_min, summary.band_lat_max,
+            summary.mean_u, summary.mean_v, summary.active_cells,
+            regime_label(summary.mean_u),
+        );
+    }
+    if summary.max_speed > 0.0 {
+        println!(
+            "              表層最強流: lon={:.2}, lat={:.2}, |V|={:.3} m/s (u={:+.3}, v={:+.3})",
+            summary.max_speed_lon, summary.max_speed_lat, summary.max_speed,
+            summary.max_speed_u, summary.max_speed_v,
+        );
+    }
+    println!("              入力快照の読み取り専用診断です。流向はデータが決定します（93.0アーカイブは2017–2025年の大蛇行期をカバー）。");
+}
+
+struct SurfaceFlowSummary {
+    band_lat_min: f64,
+    band_lat_max: f64,
+    active_cells: usize,
+    mean_u: f64,
+    mean_v: f64,
+    max_speed: f64,
+    max_speed_lon: f64,
+    max_speed_lat: f64,
+    max_speed_u: f64,
+    max_speed_v: f64,
+}
+
+/// Summarize the surface (z=0) layer. Masked land/missing cells carry exact
+/// zeros and are excluded so they do not dilute the mean; the southern band
+/// is the southern quarter of the domain, where the large-meander
+/// recirculation south of Suruga Bay appears.
+fn summarize_surface_flow(
+    u: &[f32], v: &[f32], nx: usize, ny: usize,
+    latitude: &[f64], longitude: &[f64],
+) -> Option<SurfaceFlowSummary> {
+    if nx == 0 || ny == 0 || latitude.len() != ny || longitude.len() != nx {
+        return None;
+    }
+    let plane = nx * ny;
+    if u.len() < plane || v.len() < plane {
+        return None;
+    }
+    let lat_min = latitude.iter().copied().fold(f64::INFINITY, f64::min);
+    let lat_max = latitude.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let band_lat_max = lat_min + (lat_max - lat_min) * 0.25;
+    let mut sum_u = 0.0_f64;
+    let mut sum_v = 0.0_f64;
+    let mut active_cells = 0_usize;
+    let mut max_speed = 0.0_f64;
+    let mut max_at = (0_usize, 0_usize);
+    let mut max_uv = (0.0_f64, 0.0_f64);
+    for y in 0..ny {
+        for x in 0..nx {
+            let i = y * nx + x;
+            let (ui, vi) = (u[i] as f64, v[i] as f64);
+            if !ui.is_finite() || !vi.is_finite() || (ui == 0.0 && vi == 0.0) {
+                continue;
+            }
+            let speed = ui.hypot(vi);
+            if speed > max_speed {
+                max_speed = speed;
+                max_at = (x, y);
+                max_uv = (ui, vi);
+            }
+            if latitude[y] <= band_lat_max {
+                sum_u += ui;
+                sum_v += vi;
+                active_cells += 1;
+            }
+        }
+    }
+    let (mean_u, mean_v) = if active_cells > 0 {
+        (sum_u / active_cells as f64, sum_v / active_cells as f64)
+    } else {
+        (0.0, 0.0)
+    };
+    Some(SurfaceFlowSummary {
+        band_lat_min: lat_min,
+        band_lat_max,
+        active_cells,
+        mean_u,
+        mean_v,
+        max_speed,
+        max_speed_lon: longitude[max_at.0],
+        max_speed_lat: latitude[max_at.1],
+        max_speed_u: max_uv.0,
+        max_speed_v: max_uv.1,
+    })
+}
+
+fn regime_label(mean_u: f64) -> &'static str {
+    if mean_u <= -0.02 {
+        "西向き卓越（大蛇行期の還流と整合）"
+    } else if mean_u >= 0.02 {
+        "東向き卓越（通常流路の向き）"
+    } else {
+        "東西成分は弱い（判定保留）"
+    }
+}
+
 fn expand_profile(
     source: &[f32], source_depths: &[f32], target_depths: &[f32], plane: usize,
     decay_scale: f32, attenuate_deep: bool,
@@ -418,3 +611,68 @@ fn average_step(values: &[f32]) -> f32 {
 }
 fn strictly_increasing(values: &[f32]) -> bool { values.windows(2).all(|w| w[1] > w[0]) }
 fn strictly_increasing_f64(values: &[f64]) -> bool { values.windows(2).all(|w| w[1] > w[0]) }
+
+#[cfg(test)]
+mod missing_value_tests {
+    use super::sanitize_source_cells;
+
+    #[test]
+    fn hycom_fill_marker_is_sanitized_per_variable() {
+        let mut u = vec![0.25, -30_000.0, 0.10];
+        let mut v = vec![0.10, 0.20, 0.05];
+        let mut w = vec![0.0, 0.0, 0.0];
+        let mut t = vec![20.0, 18.0, 19.0];
+        let mut s = vec![34.0, 34.5, 34.2];
+
+        let removed = sanitize_source_cells(&mut u, &mut v, &mut w, &mut t, &mut s);
+
+        assert_eq!(removed, 1);
+        assert_eq!([u[1], v[1], w[1], t[1], s[1]], [0.0, 0.20, 0.0, 18.0, 34.5]);
+        assert_eq!(u[0], 0.25);
+        assert_eq!(v[2], 0.05);
+    }
+}
+
+#[cfg(test)]
+mod surface_flow_regime_tests {
+    use super::{regime_label, summarize_surface_flow};
+
+    #[test]
+    fn westward_southern_band_and_northward_jet_are_summarized() {
+        let (nx, ny) = (3, 4);
+        let latitude = vec![34.0, 34.4, 34.8, 35.2];
+        let longitude = vec![138.0, 138.5, 139.0];
+        let mut u = vec![0.0_f32; nx * ny];
+        let mut v = vec![0.0_f32; nx * ny];
+        for x in 0..nx {
+            u[x] = -0.3;
+            v[x] = 0.1;
+        }
+        u[3 * nx + 2] = 0.05;
+        v[3 * nx + 2] = 1.0;
+
+        let summary = summarize_surface_flow(&u, &v, nx, ny, &latitude, &longitude).unwrap();
+
+        assert_eq!(summary.active_cells, 3);
+        assert!((summary.mean_u + 0.3).abs() < 1.0e-6);
+        assert!((summary.max_speed - 1.0_f64.hypot(0.05)).abs() < 1.0e-6);
+        assert_eq!(summary.max_speed_lon, 139.0);
+        assert_eq!(summary.max_speed_lat, 35.2);
+        assert_eq!(regime_label(summary.mean_u), "西向き卓越（大蛇行期の還流と整合）");
+    }
+
+    #[test]
+    fn masked_zero_cells_do_not_dilute_the_mean() {
+        let u = vec![-0.4_f32, 0.0, 0.2, 0.0];
+        let v = vec![0.0_f32, 0.0, 0.1, 0.0];
+        let summary = summarize_surface_flow(&u, &v, 2, 2, &[34.0, 35.0], &[138.0, 139.0]).unwrap();
+        assert_eq!(summary.active_cells, 1);
+        assert!((summary.mean_u + 0.4).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn mismatched_axes_return_none() {
+        assert!(summarize_surface_flow(&[], &[], 0, 0, &[], &[]).is_none());
+        assert!(summarize_surface_flow(&[0.0; 4], &[0.0; 4], 2, 2, &[34.0], &[138.0, 139.0]).is_none());
+    }
+}

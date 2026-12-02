@@ -20,6 +20,6 @@ impl BottomDragOperator{
         encoder.set_buffer(6,Some(mask.buffer()),0);encoder.set_buffer(7,Some(grid_buffer.buffer()),0);
         encoder.set_buffer(8,Some(dt_buffer.buffer()),0);encoder.set_buffer(9,Some(cd_buffer.buffer()),0);
         let threads=MTLSize{width:8,height:8,depth:8};let groups=MTLSize{width:((grid.nx()+7)/8) as u64,height:((grid.ny()+7)/8) as u64,depth:((grid.nz()+7)/8) as u64};
-        encoder.dispatch_thread_groups(groups,threads);encoder.end_encoding();command_buffer.commit();command_buffer.wait_until_completed();output
+        encoder.dispatch_thread_groups(groups,threads);encoder.end_encoding();context.submit(&command_buffer);output
     }
 }

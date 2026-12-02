@@ -73,31 +73,31 @@
   "files": [
     {
       "role": "public_terrain_source",
-      "path": "/Users/sugisaku/Developer/Suruga-Wan/data/raw/gebco_2026_n35.9_s33.2_w137.5_e139.4.nc",
+      "path": "/Users/sugisaku/Downloads/SOS_flow_motion_recovery/data/raw/gebco_2026_n35.9_s33.2_w137.5_e139.4.nc",
       "exists": true,
       "bytes": 605032
     },
     {
       "role": "public_ocean_netcdf",
-      "path": "/Users/sugisaku/Developer/Suruga-Wan/data/raw/hycom_kuroshio_transport.nc",
+      "path": "/Users/sugisaku/Downloads/SOS_flow_motion_recovery/data/raw/hycom_kuroshio_transport.nc",
       "exists": true,
       "bytes": 144063
     },
     {
       "role": "netcdf_preprocess_manifest",
-      "path": "/Users/sugisaku/Developer/Suruga-Wan/runs/suruga_bay/preprocessed/preprocess_manifest.json",
+      "path": "/Users/sugisaku/Downloads/SOS_flow_motion_recovery/runs/suruga_bay/preprocessed/preprocess_manifest.json",
       "exists": true,
-      "bytes": 696
+      "bytes": 724
     },
     {
       "role": "terrain",
-      "path": "/Users/sugisaku/Developer/Suruga-Wan/runs/suruga_bay/preprocessed/terrain_source.snc",
+      "path": "/Users/sugisaku/Downloads/SOS_flow_motion_recovery/runs/suruga_bay/preprocessed/terrain_source.snc",
       "exists": true,
       "bytes": 578746
     },
     {
       "role": "source_bundle",
-      "path": "/Users/sugisaku/Developer/Suruga-Wan/runs/suruga_bay/preprocessed/ocean_source.sosdata",
+      "path": "/Users/sugisaku/Downloads/SOS_flow_motion_recovery/runs/suruga_bay/preprocessed/ocean_source.sosdata",
       "exists": true,
       "bytes": 673430
     }

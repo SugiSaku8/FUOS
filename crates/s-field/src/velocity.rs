@@ -193,9 +193,7 @@ impl VelocityField {
 
         let (y0, y1, wy) = bracket_axis(coord.latitude(), latitude)?;
 
-        let depth_values: Vec<f64> = coord.depth().iter().map(|&value| value as f64).collect();
-
-        let (z0, z1, wz) = bracket_axis(&depth_values, depth as f64)?;
+        let (z0, z1, wz) = bracket_axis_f32(coord.depth(), depth as f64)?;
 
         // A single time slice represents a time-independent field.
         let (t0, t1, wt) = if coord.time_steps() == 1 {
@@ -271,6 +269,68 @@ impl VelocityField {
             w,
         }
     }
+
+    /// Extracts the four lateral open-boundary faces from the first time slice.
+    ///
+    /// The Kuroshio enters the Suruga Bay domain through the southern and western
+    /// faces and leaves through the eastern face, so a faithful open-boundary
+    /// forcing must preserve all four faces, not only the eastern one.
+    ///
+    /// Each returned component vector uses the solver's combined layout
+    /// `[west(ny*nz), east(ny*nz), south(nx*nz), north(nx*nz)]` where:
+    /// - west/east faces are indexed `z*ny + y` (fixed longitude, x=0 / x=nx-1),
+    /// - south/north faces are indexed `z*nx + x` (fixed latitude, y=0 / y=ny-1).
+    ///
+    /// Returns `None` when the field is empty or the component lengths disagree
+    /// with the grid, so callers can fall back to a synthetic boundary.
+    pub fn prescribed_boundary_faces(&self) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>, [usize; 3])> {
+        let [nz, ny, nx] = self.shape();
+        if nx == 0 || ny == 0 || nz == 0 {
+            return None;
+        }
+        let plane = nx * ny;
+        let count = plane * nz;
+        let u = self.u.time_slice(0)?;
+        let v = self.v.time_slice(0)?;
+        let w = self.w.time_slice(0)?;
+        if u.len() != count || v.len() != count || w.len() != count {
+            return None;
+        }
+
+        let yz = ny * nz;
+        let xz = nx * nz;
+        let len = 2 * yz + 2 * xz;
+        let mut face_u = vec![0.0_f32; len];
+        let mut face_v = vec![0.0_f32; len];
+        let mut face_w = vec![0.0_f32; len];
+
+        for z in 0..nz {
+            for y in 0..ny {
+                let west = z * plane + y * nx;
+                let east = west + nx - 1;
+                let f = z * ny + y;
+                face_u[f] = u[west];
+                face_v[f] = v[west];
+                face_w[f] = w[west];
+                face_u[yz + f] = u[east];
+                face_v[yz + f] = v[east];
+                face_w[yz + f] = w[east];
+            }
+            for x in 0..nx {
+                let south = z * plane + x;
+                let north = z * plane + (ny - 1) * nx + x;
+                let f = z * nx + x;
+                face_u[2 * yz + f] = u[south];
+                face_v[2 * yz + f] = v[south];
+                face_w[2 * yz + f] = w[south];
+                face_u[2 * yz + xz + f] = u[north];
+                face_v[2 * yz + xz + f] = v[north];
+                face_w[2 * yz + xz + f] = w[north];
+            }
+        }
+
+        Some((face_u, face_v, face_w, [nx, ny, nz]))
+    }
 }
 
 /// Finds the surrounding indices and interpolation weight.
@@ -334,23 +394,134 @@ fn bracket_axis(axis: &[f64], value: f64) -> Option<(usize, usize, f64)> {
         return Some((index, index, 0.0));
     }
 
-    // Locate the interval containing the requested value.
-    for i in 0..axis.len() - 1 {
-        let a = axis[i];
-        let b = axis[i + 1];
+    // Locate the interval containing the requested value with a binary search.
+    // The axis has already been validated as finite and strictly monotonic.
+    let last_index = axis.len() - 1;
+    let upper = if ascending {
+        axis.partition_point(|&v| v < value).clamp(1, last_index)
+    } else {
+        axis.partition_point(|&v| v > value).clamp(1, last_index)
+    };
+    let lower = upper - 1;
+    let a = axis[lower];
+    let b = axis[upper];
+    let span = b - a;
+    let weight = if span != 0.0 { (value - a) / span } else { 0.0 };
+    Some((lower, upper, weight))
+}
 
-        let inside = if ascending {
-            value >= a && value <= b
-        } else {
-            value <= a && value >= b
-        };
-
-        if inside {
-            let weight = (value - a) / (b - a);
-
-            return Some((i, i + 1, weight));
+/// f32 軸版の `bracket_axis`。深度軸のように f32 で格納された軸を、
+/// 毎回の f64 ベクタ確保なしに直接二分探索する。
+fn bracket_axis_f32(axis: &[f32], value: f64) -> Option<(usize, usize, f64)> {
+    if axis.is_empty() || !value.is_finite() {
+        return None;
+    }
+    if axis.iter().any(|coordinate| !coordinate.is_finite()) {
+        return None;
+    }
+    if axis.len() == 1 {
+        return if value == axis[0] as f64 { Some((0, 0, 0.0)) } else { None };
+    }
+    let ascending = axis[1] > axis[0];
+    for pair in axis.windows(2) {
+        if ascending {
+            if pair[1] <= pair[0] {
+                return None;
+            }
+        } else if pair[1] >= pair[0] {
+            return None;
         }
     }
+    let first = axis[0] as f64;
+    let last_value = axis[axis.len() - 1] as f64;
+    if ascending {
+        if value < first || value > last_value {
+            return None;
+        }
+    } else if value > first || value < last_value {
+        return None;
+    }
+    if value == first {
+        return Some((0, 0, 0.0));
+    }
+    if value == last_value {
+        let index = axis.len() - 1;
+        return Some((index, index, 0.0));
+    }
+    let last = axis.len() - 1;
+    let upper = if ascending {
+        axis.partition_point(|&v| (v as f64) < value).clamp(1, last)
+    } else {
+        axis.partition_point(|&v| (v as f64) > value).clamp(1, last)
+    };
+    let lower = upper - 1;
+    let a = axis[lower] as f64;
+    let b = axis[upper] as f64;
+    let span = b - a;
+    let weight = if span != 0.0 { (value - a) / span } else { 0.0 };
+    Some((lower, upper, weight))
+}
 
-    None
+#[cfg(test)]
+mod boundary_face_tests {
+    use super::VelocityField;
+    use crate::Grid4D;
+
+    /// Build a field whose value encodes its (x, y, z) so each face is distinguishable.
+    fn encoded_field(nx: usize, ny: usize, nz: usize) -> VelocityField {
+        let grid = Grid4D::new([1, nz, ny, nx], [1.0, 1.0, 1.0, 1.0]);
+        let mut velocity = VelocityField::new(grid);
+        let plane = nx * ny;
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let i = z * plane + y * nx + x;
+                    let value = (100 * z + 10 * y + x) as f32;
+                    velocity.u_mut().as_mut_slice()[i] = value;
+                    velocity.v_mut().as_mut_slice()[i] = value + 0.5;
+                    velocity.w_mut().as_mut_slice()[i] = value + 0.25;
+                }
+            }
+        }
+        velocity
+    }
+
+    #[test]
+    fn captures_all_four_lateral_faces_with_correct_layout() {
+        let (nx, ny, nz) = (4, 3, 2);
+        let velocity = encoded_field(nx, ny, nz);
+        let (fu, fv, fw, dims) = velocity.prescribed_boundary_faces().unwrap();
+        assert_eq!(dims, [nx, ny, nz]);
+        let yz = ny * nz;
+        let xz = nx * nz;
+        assert_eq!(fu.len(), 2 * yz + 2 * xz);
+
+        let plane = nx * ny;
+        for z in 0..nz {
+            for y in 0..ny {
+                let f = z * ny + y;
+                let west = (100 * z + 10 * y) as f32;
+                let east = (100 * z + 10 * y + (nx - 1)) as f32;
+                assert_eq!(fu[f], west, "west face u");
+                assert_eq!(fv[f], west + 0.5);
+                assert_eq!(fw[f], west + 0.25);
+                assert_eq!(fu[yz + f], east, "east face u");
+            }
+            for x in 0..nx {
+                let f = z * nx + x;
+                let south = (100 * z + x) as f32;
+                let north = (100 * z + 10 * (ny - 1) + x) as f32;
+                assert_eq!(fu[2 * yz + f], south, "south face u");
+                assert_eq!(fu[2 * yz + xz + f], north, "north face u");
+            }
+        }
+        let _ = plane;
+    }
+
+    #[test]
+    fn empty_field_returns_none() {
+        let grid = Grid4D::new([1, 0, 0, 0], [1.0, 1.0, 1.0, 1.0]);
+        let velocity = VelocityField::new(grid);
+        assert!(velocity.prescribed_boundary_faces().is_none());
+    }
 }

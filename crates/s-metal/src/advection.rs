@@ -26,7 +26,7 @@ impl AdvectionOperator {
         encoder.set_buffer(3,Some(output.u.buffer()),0);encoder.set_buffer(4,Some(output.v.buffer()),0);encoder.set_buffer(5,Some(output.w.buffer()),0);
         encoder.set_buffer(6,Some(grid_buffer.buffer()),0);encoder.set_buffer(7,Some(dt_buffer.buffer()),0);
         let threads=MTLSize{width:8,height:8,depth:8};let groups=groups_for(grid);
-        encoder.dispatch_thread_groups(groups,threads);encoder.end_encoding();command_buffer.commit();command_buffer.wait_until_completed();output
+        encoder.dispatch_thread_groups(groups,threads);encoder.end_encoding();context.submit(&command_buffer);output
     }
 
     /// Second-order SSP Runge-Kutta for the nonlinear advection term. Both stages are
@@ -46,7 +46,7 @@ impl AdvectionOperator {
         second.set_buffer(3,Some(stage.u.buffer()),0);second.set_buffer(4,Some(stage.v.buffer()),0);second.set_buffer(5,Some(stage.w.buffer()),0);
         second.set_buffer(6,Some(output.u.buffer()),0);second.set_buffer(7,Some(output.v.buffer()),0);second.set_buffer(8,Some(output.w.buffer()),0);
         second.set_buffer(9,Some(grid_buffer.buffer()),0);second.set_buffer(10,Some(dt_buffer.buffer()),0);
-        second.dispatch_thread_groups(groups,threads);second.end_encoding();command_buffer.commit();command_buffer.wait_until_completed();output
+        second.dispatch_thread_groups(groups,threads);second.end_encoding();context.submit(&command_buffer);output
     }
 }
 

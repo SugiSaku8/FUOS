@@ -529,7 +529,11 @@ mod tests {
         assert_eq!(clipped.longitude, vec![137.5, 138.0, 138.5]);
         assert_eq!(clipped.latitude, vec![33.5, 34.0, 34.5]);
         assert_eq!(clipped.shape, vec![3, 3]);
-        assert_eq!(clipped.elevation_m, vec![-5.0, -6.0, -7.0, -10.0, -11.0, -12.0, -15.0, -16.0, -17.0]);
+        // Source index = y * width + x with width = 5. The window selects
+        // x in {1,2,3} and y in {1,2,3}, so the first kept value is -(1*5+1) = -6.
+        // (The previous expectation -5,-6,-7,... used columns 0..2 and was
+        // inconsistent with the longitude assertion above.)
+        assert_eq!(clipped.elevation_m, vec![-6.0, -7.0, -8.0, -11.0, -12.0, -13.0, -16.0, -17.0, -18.0]);
     }
 
     #[test]

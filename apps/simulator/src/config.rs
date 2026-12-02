@@ -41,7 +41,98 @@ pub struct InputConfig {
     /// Public NetCDF input configuration (GEBCO terrain + HYCOM/ocean fields).
     #[serde(default)]
     pub netcdf: Option<NetcdfInputConfig>,
+    /// Satellite observation inputs (surface chlorophyll for the plankton anchor).
+    #[serde(default)]
+    pub observations: ObservationsConfig,
 }
+
+/// 衛星観測入力の設定（HYCOM の input.netcdf と同じく設定ファイルで取得先を
+/// 切り替えられる）。表示専用の診断入力であり、ソルバーの入力は変わらない。
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ObservationsConfig {
+    /// 表層クロロフィル a（衛星海色）。未設定なら従来どおり
+    /// runs/<case>/observations/chl_*.csv の自動探索のみ行う。
+    #[serde(default)]
+    pub chlorophyll: Option<ChlorophyllInputConfig>,
+}
+
+/// 表層クロロフィル観測の取得・読み込み設定。
+///
+/// `cargo run -p simulator -- get --chlorophyll` が ERDDAP griddap から
+/// 設定領域・時刻の CSV を取得して SOS 形式で保存する。シミュレーション
+/// 起動時は `file`（明示パス）→ 出力ディレクトリの chl_*.csv 自動探索
+/// の順で読み込む。`enabled=false` で観測読み込みを無効化できる。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChlorophyllInputConfig {
+    /// 観測の読み込み・取得を有効にするか。
+    #[serde(default = "default_chl_enabled")]
+    pub enabled: bool,
+    /// ERDDAP griddap データセット endpoint（.csv は付けない）。
+    #[serde(default = "default_chl_erddap_url")]
+    pub erddap_url: String,
+    /// 取得変数名（ERDDAP の変数 ID）。
+    #[serde(default = "default_chl_variable")]
+    pub variable: String,
+    /// 要求時刻（ISO-8601）。8日合成データセットは合成の代表時刻を指定する。
+    /// 未取得時は必須（get --chlorophyll がエラーで案内する）。
+    #[serde(default)]
+    pub time: Option<String>,
+    /// 合成期間などの注記（CSV メタデータとパネルに記録）。
+    #[serde(default)]
+    pub window: Option<String>,
+    /// 明示的な取得領域。未設定なら input.netcdf.region + margin_deg。
+    #[serde(default)]
+    pub region: Option<NetcdfRegionConfig>,
+    /// netcdf.region から外側へ広げるマージン [度]。
+    #[serde(default = "default_chl_margin")]
+    pub margin_deg: f64,
+    /// SOS CSV の保存・読み込みパス（ワークスペース相対可）。
+    /// 未設定なら <output.root>/observations/chl_<dataset>_<date>.csv。
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// 観測が得られない水柱のフォールバック クロロフィル [mg/m³]。
+    #[serde(default = "default_chl_background")]
+    pub background_mg_m3: f64,
+    /// 雲ギャップを最近傍有効セルで補う半径 [度]。
+    #[serde(default = "default_chl_radius")]
+    pub nearest_radius_deg: f64,
+    /// クロロフィル → 植物プランクトン窒素換算の C:Chl 比 [g/g]（仮定）。
+    /// Redfield C:N=106:16 と炭素原子量 12 から換算係数を導く。
+    #[serde(default = "default_chl_c_chl")]
+    pub c_chl_g_g: f64,
+    /// CSV メタデータに記録する DOI（任意）。
+    #[serde(default)]
+    pub doi: Option<String>,
+}
+
+impl Default for ChlorophyllInputConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_chl_enabled(),
+            erddap_url: default_chl_erddap_url(),
+            variable: default_chl_variable(),
+            time: None,
+            window: None,
+            region: None,
+            margin_deg: default_chl_margin(),
+            file: None,
+            background_mg_m3: default_chl_background(),
+            nearest_radius_deg: default_chl_radius(),
+            c_chl_g_g: default_chl_c_chl(),
+            doi: None,
+        }
+    }
+}
+
+fn default_chl_enabled() -> bool { true }
+fn default_chl_erddap_url() -> String {
+    "https://coastwatch.pfeg.noaa.gov/erddap/griddap/erdMH1chla8day".to_string()
+}
+fn default_chl_variable() -> String { "chlorophyll".to_string() }
+fn default_chl_margin() -> f64 { 0.05 }
+fn default_chl_background() -> f64 { 0.10 }
+fn default_chl_radius() -> f64 { 0.75 }
+fn default_chl_c_chl() -> f64 { 50.0 }
 
 
 #[derive(Clone, Debug, Deserialize)]
@@ -150,6 +241,16 @@ pub struct SimulationConfig {
     pub vertical_viscosity_m2_s: f32,
     #[serde(default = "default_bottom_drag")]
     pub bottom_drag_coefficient: f32,
+    /// Maximum vertical line-relaxation sweeps for the pressure projection.
+    /// More sweeps reduce the residual divergence (higher accuracy) at more GPU
+    /// work. The anisotropic ocean grid converges far faster with line relaxation
+    /// than with the legacy point-Jacobi iterations.
+    #[serde(default = "default_pressure_max_sweeps")]
+    pub pressure_max_sweeps: usize,
+    /// Relative Poisson-residual tolerance for early exit of the pressure solve
+    /// (CPU backend). Smaller means a more nearly divergence-free projection.
+    #[serde(default = "default_pressure_tolerance")]
+    pub pressure_tolerance: f32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -186,6 +287,8 @@ fn default_scalar_diffusivity() -> f32 { 1.0e-5 }
 fn default_horizontal_viscosity() -> f32 { 10.0 }
 fn default_vertical_viscosity() -> f32 { 1.0e-4 }
 fn default_bottom_drag() -> f32 { 2.5e-3 }
+fn default_pressure_max_sweeps() -> usize { 96 }
+fn default_pressure_tolerance() -> f32 { 1.0e-4 }
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -221,6 +324,42 @@ impl Config {
         netcdf.ocean_file.clone().unwrap_or_else(|| PathBuf::from(format!("data/raw/hycom_{}.nc", self.study.goal)))
     }
 
+    /// 有効なクロロフィル観測設定（enabled=false なら None）。
+    pub fn chlorophyll(&self) -> Option<&ChlorophyllInputConfig> {
+        self.input.observations.chlorophyll.as_ref().filter(|chl| chl.enabled)
+    }
+
+    /// クロロフィル SOS CSV の保存・読み込みパス（未解決パス）。
+    pub fn chlorophyll_output_path(&self, chl: &ChlorophyllInputConfig) -> PathBuf {
+        if let Some(file) = &chl.file {
+            return file.clone();
+        }
+        let dataset = chl.erddap_url.trim_end_matches('/')
+            .rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("chlorophyll");
+        let date: String = chl.time.as_deref()
+            .map(|t| t.chars().take(10).collect())
+            .unwrap_or_else(|| "latest".to_string());
+        self.output.root.join("observations").join(format!("chl_{dataset}_{date}.csv"))
+    }
+
+    /// クロロフィル取得領域 (lon_min, lon_max, lat_min, lat_max)。
+    /// 明示 region があればそれを使い、無ければ netcdf.region を
+    /// margin_deg だけ外側へ広げる。どちらも無ければエラー。
+    pub fn chlorophyll_region(&self, chl: &ChlorophyllInputConfig) -> Result<(f64, f64, f64, f64)> {
+        if let Some(region) = &chl.region {
+            return Ok((region.longitude_min, region.longitude_max, region.latitude_min, region.latitude_max));
+        }
+        let netcdf = self.input.netcdf.as_ref().ok_or_else(|| anyhow::anyhow!(
+            "クロロフィル取得領域には input.observations.chlorophyll.region か input.netcdf.region が必要です"))?;
+        let margin = chl.margin_deg.max(0.0);
+        Ok((
+            netcdf.region.longitude_min - margin,
+            netcdf.region.longitude_max + margin,
+            netcdf.region.latitude_min - margin,
+            netcdf.region.latitude_max + margin,
+        ))
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.name.trim().is_empty(), "name は空にできません");
         self.study.requested_fields()?;
@@ -247,6 +386,28 @@ impl Config {
                     "input.netcdf.variables のキー・値は空にできません");
             }
         }
+        if let Some(chl) = &self.input.observations.chlorophyll {
+            ensure!(chl.erddap_url.starts_with("https://") || chl.erddap_url.starts_with("http://"),
+                "input.observations.chlorophyll.erddap_url は http(s) URL にしてください");
+            ensure!(!chl.variable.trim().is_empty(),
+                "input.observations.chlorophyll.variable は空にできません");
+            if let Some(time) = &chl.time {
+                ensure!(time.contains('T'),
+                    "input.observations.chlorophyll.time は ISO-8601 時刻（例: 2019-09-02T00:00:00Z）にしてください");
+            }
+            ensure!(chl.margin_deg.is_finite() && chl.margin_deg >= 0.0,
+                "input.observations.chlorophyll.margin_deg は0以上の有限値にしてください");
+            ensure!(chl.background_mg_m3.is_finite() && chl.background_mg_m3 >= 0.0,
+                "input.observations.chlorophyll.background_mg_m3 は0以上の有限値にしてください");
+            ensure!(chl.nearest_radius_deg.is_finite() && chl.nearest_radius_deg > 0.0,
+                "input.observations.chlorophyll.nearest_radius_deg は正の有限値にしてください");
+            ensure!(chl.c_chl_g_g.is_finite() && chl.c_chl_g_g > 0.0,
+                "input.observations.chlorophyll.c_chl_g_g は正の有限値にしてください（C:Chl 比の仮定）");
+            if let Some(region) = &chl.region {
+                ensure!(region.longitude_min < region.longitude_max && region.latitude_min < region.latitude_max,
+                    "input.observations.chlorophyll.region は min < max にしてください");
+            }
+        }
         ensure!(self.grid.depth_interval_m.is_finite() && self.grid.depth_interval_m > 0.0,
             "grid.depth_interval_m は正の有限値にしてください");
         ensure!(self.grid.deep_velocity_decay_scale_m.is_finite() && self.grid.deep_velocity_decay_scale_m > 0.0,
@@ -269,6 +430,10 @@ impl Config {
             "simulation.vertical_viscosity_m2_s は0以上の有限値にしてください");
         ensure!(self.simulation.bottom_drag_coefficient.is_finite() && (0.0..=0.1).contains(&self.simulation.bottom_drag_coefficient),
             "simulation.bottom_drag_coefficient は0..=0.1の有限値にしてください");
+        ensure!(self.simulation.pressure_max_sweeps >= 1 && self.simulation.pressure_max_sweeps <= 4096,
+            "simulation.pressure_max_sweeps は1..=4096にしてください");
+        ensure!(self.simulation.pressure_tolerance.is_finite() && self.simulation.pressure_tolerance > 0.0,
+            "simulation.pressure_tolerance は正の有限値にしてください");
         ensure!(self.render.contour_interval_m.is_finite() && self.render.contour_interval_m > 0.0,
             "render.contour_interval_m は正の有限値にしてください");
         ensure!(self.render.flow_line_count > 0, "render.flow_line_count は1以上にしてください");
@@ -296,6 +461,46 @@ fn find_workspace_root(start: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+mod pressure_config_tests {
+    use super::Config;
+
+    const MINIMAL: &str = r#"{
+        "name": "test",
+        "input": { "netcdf": { "region": {
+            "longitude_min": 137.5, "longitude_max": 139.4,
+            "latitude_min": 33.9, "latitude_max": 35.3 } } },
+        "grid": { "depth_interval_m": 250.0, "deep_velocity_decay_scale_m": 1200.0,
+            "terrain_vertical_scale": 5.0, "world_scale": 100000.0 },
+        "simulation": { "dt_seconds": 0.01, "duration_seconds": 60.0, "steps_per_frame": 1,
+            "steps_per_checkpoint": 600, "use_metal": true, "kuroshio_inflow": true },
+        "render": { "enabled": true, "show_ocean_surface": true, "show_bathymetry_contours": true,
+            "contour_interval_m": 100.0, "particle_trail_points": 48, "particle_speed_multiplier": 10.0,
+            "seed_stride_x": 1, "seed_stride_y": 1 },
+        "output": { "root": "runs/test", "save_checkpoints": false, "save_final": false }
+    }"#;
+
+    #[test]
+    fn pressure_solver_defaults_apply_when_absent() {
+        let config: Config = serde_json::from_str(MINIMAL).unwrap();
+        assert_eq!(config.simulation.pressure_max_sweeps, 96);
+        assert!((config.simulation.pressure_tolerance - 1.0e-4).abs() < 1.0e-12);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn pressure_solver_validation_rejects_out_of_range() {
+        let mut json: serde_json::Value = serde_json::from_str(MINIMAL).unwrap();
+        json["simulation"]["pressure_max_sweeps"] = serde_json::json!(0);
+        let bad: Config = serde_json::from_value(json).unwrap();
+        assert!(bad.validate().is_err());
+        let mut json2: serde_json::Value = serde_json::from_str(MINIMAL).unwrap();
+        json2["simulation"]["pressure_tolerance"] = serde_json::json!(0.0);
+        let bad2: Config = serde_json::from_value(json2).unwrap();
+        assert!(bad2.validate().is_err());
+    }
+}
+
+#[cfg(test)]
 mod study_tests {
     use super::StudyConfig;
 
@@ -312,5 +517,105 @@ mod study_tests {
     #[test]
     fn unknown_study_goal_is_rejected() {
         assert!(StudyConfig { goal: "not_a_goal".into() }.requested_fields().is_err());
+    }
+}
+
+#[cfg(test)]
+mod observations_tests {
+    use super::{ChlorophyllInputConfig, Config, ObservationsConfig};
+
+    const MINIMAL: &str = r#"{
+        "name": "test",
+        "input": { "netcdf": { "region": {
+            "longitude_min": 137.5, "longitude_max": 139.4,
+            "latitude_min": 33.9, "latitude_max": 35.3 } } },
+        "grid": { "depth_interval_m": 250.0, "deep_velocity_decay_scale_m": 1200.0,
+            "terrain_vertical_scale": 5.0, "world_scale": 100000.0 },
+        "simulation": { "dt_seconds": 0.01, "duration_seconds": 60.0, "steps_per_frame": 1,
+            "steps_per_checkpoint": 600, "use_metal": true, "kuroshio_inflow": true },
+        "render": { "enabled": true, "show_ocean_surface": true, "show_bathymetry_contours": true,
+            "contour_interval_m": 100.0, "particle_trail_points": 48, "particle_speed_multiplier": 10.0,
+            "seed_stride_x": 1, "seed_stride_y": 1 },
+        "output": { "root": "runs/test", "save_checkpoints": false, "save_final": false }
+    }"#;
+
+    fn config_with_chlorophyll(chl: serde_json::Value) -> Config {
+        let mut json: serde_json::Value = serde_json::from_str(MINIMAL).unwrap();
+        json["input"]["observations"] = serde_json::json!({ "chlorophyll": chl });
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn absent_observations_section_keeps_legacy_glob_behavior() {
+        let config: Config = serde_json::from_str(MINIMAL).unwrap();
+        assert!(config.input.observations.chlorophyll.is_none());
+        assert!(config.chlorophyll().is_none());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn chlorophyll_defaults_match_the_documented_anchor() {
+        let parsed: ObservationsConfig = serde_json::from_str(r#"{ "chlorophyll": {} }"#).unwrap();
+        let chl = parsed.chlorophyll.unwrap();
+        assert!(chl.enabled);
+        assert!(chl.erddap_url.contains("erdMH1chla8day"));
+        assert_eq!(chl.variable, "chlorophyll");
+        assert!((chl.background_mg_m3 - 0.10).abs() < 1.0e-12);
+        assert!((chl.nearest_radius_deg - 0.75).abs() < 1.0e-12);
+        assert!((chl.c_chl_g_g - 50.0).abs() < 1.0e-12);
+        assert!(chl.time.is_none(), "time must be explicit for fetching");
+    }
+
+    #[test]
+    fn disabled_chlorophyll_is_not_used() {
+        let config = config_with_chlorophyll(serde_json::json!({ "enabled": false }));
+        config.validate().unwrap();
+        assert!(config.input.observations.chlorophyll.is_some());
+        assert!(config.chlorophyll().is_none(), "enabled=false must disable loading");
+    }
+
+    #[test]
+    fn chlorophyll_validation_rejects_bad_url_and_nonpositive_assumptions() {
+        let bad_url = config_with_chlorophyll(serde_json::json!({ "erddap_url": "ftp://example.com" }));
+        assert!(bad_url.validate().is_err());
+        let bad_c_chl = config_with_chlorophyll(serde_json::json!({ "c_chl_g_g": 0.0 }));
+        assert!(bad_c_chl.validate().is_err());
+        let bad_radius = config_with_chlorophyll(serde_json::json!({ "nearest_radius_deg": -1.0 }));
+        assert!(bad_radius.validate().is_err());
+        let bad_time = config_with_chlorophyll(serde_json::json!({ "time": "2019-09-02" }));
+        assert!(bad_time.validate().is_err());
+        let ok = config_with_chlorophyll(serde_json::json!({ "time": "2019-09-02T00:00:00Z" }));
+        ok.validate().unwrap();
+    }
+
+    #[test]
+    fn chlorophyll_region_expands_netcdf_region_by_margin() {
+        let config = config_with_chlorophyll(serde_json::json!({ "margin_deg": 0.05 }));
+        let chl = config.chlorophyll().unwrap();
+        let (lon0, lon1, lat0, lat1) = config.chlorophyll_region(chl).unwrap();
+        assert!((lon0 - 137.45).abs() < 1.0e-9);
+        assert!((lon1 - 139.45).abs() < 1.0e-9);
+        assert!((lat0 - 33.85).abs() < 1.0e-9);
+        assert!((lat1 - 35.35).abs() < 1.0e-9);
+        // 明示 region は margin より優先される。
+        let explicit = config_with_chlorophyll(serde_json::json!({
+            "region": { "longitude_min": 130.0, "longitude_max": 140.0,
+                "latitude_min": 30.0, "latitude_max": 36.0 },
+            "margin_deg": 5.0
+        }));
+        let chl = explicit.chlorophyll().unwrap();
+        assert_eq!(explicit.chlorophyll_region(chl).unwrap(), (130.0, 140.0, 30.0, 36.0));
+    }
+
+    #[test]
+    fn chlorophyll_output_path_defaults_under_output_root_and_honors_override() {
+        let config = config_with_chlorophyll(serde_json::json!({ "time": "2019-09-02T00:00:00Z" }));
+        let chl = config.chlorophyll().unwrap();
+        let path = config.chlorophyll_output_path(chl);
+        assert_eq!(path.to_string_lossy(), "runs/test/observations/chl_erdMH1chla8day_2019-09-02.csv");
+        let overridden = config_with_chlorophyll(serde_json::json!({ "file": "custom/obs.csv" }));
+        let chl = overridden.chlorophyll().unwrap();
+        assert_eq!(overridden.chlorophyll_output_path(chl).to_string_lossy(), "custom/obs.csv");
+        let _ = ChlorophyllInputConfig::default();
     }
 }

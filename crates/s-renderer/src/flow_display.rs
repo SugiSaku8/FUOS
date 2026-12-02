@@ -1,0 +1,355 @@
+//! 流線・断面の表示スタイル（色分け・深度バンド・湧昇抽出）。
+//!
+//! ここにある設定はすべて「表示のみ」で、ソルバーや入力データには
+//! 一切影響しない。湧昇（鉛直流 w）の観察を目的に、
+//! - 色分けモード（中性 / 水温偏差 / 鉛直流 / 流速）
+//! - 深度バンド（この深さ帯の流線だけ描く）
+//! - 鉛直流しきい値による抽出（上昇のみ、も可能）
+//! - 鉛直移動の表示強調（軌跡の見た目だけを変え、物理は変えない）
+//! を提供する。
+
+/// 表示領域（経度帯・緯度帯）[度]。
+///
+/// 「この範囲だけ表示する」という水平方向の切り出し。表示専用で、
+/// 計算領域・入力データは変更しない。既定は全世界（フィルタなし）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeoRegion {
+    /// 経度帯 (西端, 東端) [°E]。
+    pub lon: (f32, f32),
+    /// 緯度帯 (南端, 北端) [°N]。
+    pub lat: (f32, f32),
+}
+
+impl GeoRegion {
+    /// フィルタなし（全世界）。
+    pub fn full() -> Self {
+        Self { lon: (-180.0, 180.0), lat: (-90.0, 90.0) }
+    }
+
+    /// 領域が実質的に全世界か（フィルタの短絡用）。
+    pub fn is_full(&self) -> bool {
+        self.lon.0 <= -180.0 && self.lon.1 >= 180.0 && self.lat.0 <= -90.0 && self.lat.1 >= 90.0
+    }
+
+    /// その地点が領域内か（端を含む）。
+    pub fn contains(&self, longitude: f64, latitude: f64) -> bool {
+        if !longitude.is_finite() || !latitude.is_finite() {
+            return false;
+        }
+        longitude >= self.lon.0 as f64
+            && longitude <= self.lon.1 as f64
+            && latitude >= self.lat.0 as f64
+            && latitude <= self.lat.1 as f64
+    }
+}
+
+impl Default for GeoRegion {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+
+/// 流線・粒子の色分けモード。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowColorMode {
+    /// 流向トレーサー（従来のシアン一色）。
+    Neutral,
+    /// 水温偏差＋上昇/下降のハイライト（従来の温度可視化）。
+    Temperature,
+    /// 鉛直流 w の発散カラー（上昇=暖色 / 下降=寒色）。湧昇観察用。
+    Vertical,
+    /// 水平流速の大きさ（遅い=青 → 速い=赤）。
+    Speed,
+    /// 水塊の起源深度（浅い起源=黄 / 深い起源=紫）。
+    /// 深い起源の水が浅い層に現れていれば、それが湧昇の直接の証拠。
+    OriginDepth,
+    /// 表層プランクトン（植物プランクトン P）の濃度。
+    /// 低い=暗青緑 → 高い=黄緑。湧昇域のブルームと表層流の対応を見る。
+    Plankton,
+}
+
+/// 流線表示のスタイル設定。すべて表示専用。
+#[derive(Clone, Copy, Debug)]
+pub struct FlowDisplayOptions {
+    pub color_mode: FlowColorMode,
+    /// 描画する深度帯 (浅い側, 深い側) [m, 正が下向き]。
+    pub depth_band: (f32, f32),
+    /// |w| がこの値 [m/s] 以上の線分だけ描く。0 で抽出オフ。
+    pub vertical_gate_mps: f32,
+    /// しきい値を「上昇流のみ」に限定する（w >= gate）。
+    pub upward_only: bool,
+    /// 鉛直移動の表示倍率。軌跡の見た目だけを強調する（物理は不変）。
+    pub vertical_boost: f32,
+    /// 流速カラーの基準値 [m/s]（この流速で最大色）。
+    pub speed_reference_mps: f32,
+    /// 鉛直流カラーの基準値 [m/s]（この |w| で最大色）。
+    pub vertical_reference_mps: f32,
+    /// 起源深度カラーの基準深度 [m]（この深さで最深色）。
+    pub origin_reference_depth_m: f32,
+    /// プランクトンカラーの基準濃度 [mmol/m³]（この濃度で最大色）。
+    pub plankton_reference_mmol: f32,
+    /// プランクトン抽出しきい値 [mmol/m³]。この濃度以上の線分だけ描く。0 でオフ。
+    pub plankton_gate_mmol: f32,
+    /// 表示領域（この経度帯・緯度帯の流線だけ描く）。既定は全世界。
+    pub region: GeoRegion,
+}
+
+impl Default for FlowDisplayOptions {
+    fn default() -> Self {
+        Self {
+            color_mode: FlowColorMode::Neutral,
+            depth_band: (0.0, f32::MAX),
+            vertical_gate_mps: 0.0,
+            upward_only: false,
+            vertical_boost: 1.0,
+            speed_reference_mps: 1.0,
+            vertical_reference_mps: 0.002,
+            origin_reference_depth_m: 4000.0,
+            plankton_reference_mmol: 1.0,
+            plankton_gate_mmol: 0.0,
+            region: GeoRegion::full(),
+        }
+    }
+}
+
+impl FlowDisplayOptions {
+    /// その深度・鉛直流の点が現在のフィルタを通過するか。
+    pub fn passes(&self, depth_m: f32, w_mps: f32) -> bool {
+        if !depth_m.is_finite() || !w_mps.is_finite() {
+            return false;
+        }
+        if depth_m < self.depth_band.0 || depth_m > self.depth_band.1 {
+            return false;
+        }
+        let gate = self.vertical_gate_mps.max(0.0);
+        if gate > 0.0 {
+            if self.upward_only {
+                return w_mps >= gate;
+            }
+            return w_mps.abs() >= gate;
+        }
+        true
+    }
+
+    /// 位置（経度・緯度）も含めてフィルタを通過するか。
+    /// 表示領域・深度バンド・湧昇抽出をまとめて判定する。
+    pub fn passes_geo(&self, longitude: f32, latitude: f32, depth_m: f32, w_mps: f32) -> bool {
+        self.region.contains(longitude as f64, latitude as f64)
+            && self.passes(depth_m, w_mps)
+    }
+
+    /// プランクトン抽出（ブルームのみ表示）を通過するか。
+    /// しきい値 0 で常に true（抽出オフ）。
+    pub fn passes_plankton(&self, p_mmol: f32) -> bool {
+        let gate = self.plankton_gate_mmol.max(0.0);
+        gate <= 0.0 || (p_mmol.is_finite() && p_mmol >= gate)
+    }
+}
+
+const NEUTRAL_GRAY: [f32; 3] = [0.62, 0.68, 0.72];
+const UPWELLING_HOT: [f32; 3] = [1.0, 0.30, 0.05];
+const DOWNWELLING_COLD: [f32; 3] = [0.10, 0.45, 1.0];
+
+#[inline]
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// 鉛直流の発散カラー。上昇(w>0)=暖色、下降(w<0)=寒色、ほぼゼロ=灰。
+/// `reference_mps` で ±1 に正規化される。
+pub fn vertical_color(w_mps: f32, reference_mps: f32) -> [f32; 3] {
+    let reference = reference_mps.max(1.0e-9);
+    let t = (w_mps / reference).clamp(-1.0, 1.0);
+    if t >= 0.0 {
+        lerp3(NEUTRAL_GRAY, UPWELLING_HOT, t)
+    } else {
+        lerp3(NEUTRAL_GRAY, DOWNWELLING_COLD, -t)
+    }
+}
+
+/// 流速カラー（遅い=深青 → シアン → 黄 → 赤=速い）。
+pub fn speed_color(speed_mps: f32, reference_mps: f32) -> [f32; 3] {
+    let t = (speed_mps / reference_mps.max(1.0e-9)).clamp(0.0, 1.0);
+    thermal_ramp(t)
+}
+
+/// 水塊の起源深度カラー（浅い=暖黄 → 深い=紫）。
+///
+/// 粒子の「開始点の深さ」で色を固定する。深い起源（紫）の軌跡が
+/// 浅い層まで上がって見えれば、深海から水が湧き上がっていることが
+/// 一目でわかる。`reference_depth_m` で最深色に正規化される。
+pub fn origin_depth_color(depth_m: f32, reference_depth_m: f32) -> [f32; 3] {
+    let t = (depth_m / reference_depth_m.max(1.0)).clamp(0.0, 1.0);
+    lerp3([1.0, 0.88, 0.40], [0.45, 0.20, 0.95], t)
+}
+
+/// 絶対水温などの 0..1 スカラー用サーマルランプ。
+pub fn thermal_color(t01: f32) -> [f32; 3] {
+    thermal_ramp(t01.clamp(0.0, 1.0))
+}
+
+/// 植物プランクトン濃度カラー（低い=暗青緑 → 中=緑 → 高い=黄緑）。
+///
+/// 湧昇で栄養塩が供給された域のブルームを目立たせるための専用ランプ。
+/// `reference_mmol` で最大色に正規化される。
+pub fn plankton_color(p_mmol: f32, reference_mmol: f32) -> [f32; 3] {
+    let t = (p_mmol / reference_mmol.max(1.0e-6)).clamp(0.0, 1.0);
+    const STOPS: [(f32, [f32; 3]); 4] = [
+        (0.00, [0.04, 0.16, 0.30]),
+        (0.35, [0.05, 0.45, 0.45]),
+        (0.70, [0.15, 0.75, 0.30]),
+        (1.00, [0.85, 0.95, 0.20]),
+    ];
+    for pair in STOPS.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t <= t1 {
+            let span = (t1 - t0).max(1.0e-9);
+            return lerp3(c0, c1, (t - t0) / span);
+        }
+    }
+    STOPS[STOPS.len() - 1].1
+}
+
+fn thermal_ramp(t: f32) -> [f32; 3] {
+    const STOPS: [(f32, [f32; 3]); 4] = [
+        (0.00, [0.08, 0.18, 0.50]),
+        (0.35, [0.00, 0.75, 0.95]),
+        (0.70, [0.95, 0.85, 0.20]),
+        (1.00, [0.95, 0.25, 0.10]),
+    ];
+    for pair in STOPS.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t <= t1 {
+            let span = (t1 - t0).max(1.0e-9);
+            return lerp3(c0, c1, (t - t0) / span);
+        }
+    }
+    STOPS[STOPS.len() - 1].1
+}
+
+/// 従来の温度可視化カラー（水温偏差＋上昇/下降ハイライト）。
+/// anomaly は (水温 - 領域平均) / 4 を [-1,1] にクランプした値。
+pub fn temperature_anomaly_color(anomaly: f32, w_mps: f32) -> [f32; 3] {
+    if w_mps > 0.015 {
+        [0.15, 1.0, 0.45] // 局所的な上昇
+    } else if w_mps < -0.015 {
+        [0.95, 0.35, 0.12] // 局所的な下降
+    } else if anomaly >= 0.0 {
+        [1.0, 0.35 + 0.45 * (1.0 - anomaly), 0.08] // 暖水偏差
+    } else {
+        [0.10, 0.45 + 0.35 * (1.0 + anomaly), 1.0] // 冷水偏差
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_band_and_gate_filter_points() {
+        let options = FlowDisplayOptions {
+            depth_band: (100.0, 500.0),
+            vertical_gate_mps: 0.001,
+            upward_only: true,
+            ..Default::default()
+        };
+        assert!(options.passes(250.0, 0.002));
+        assert!(!options.passes(50.0, 0.002), "shallower than band");
+        assert!(!options.passes(600.0, 0.002), "deeper than band");
+        assert!(!options.passes(250.0, -0.002), "downward rejected in upward-only mode");
+        assert!(!options.passes(250.0, 0.0005), "below gate");
+        let both = FlowDisplayOptions {
+            upward_only: false,
+            ..options
+        };
+        assert!(both.passes(250.0, -0.002), "downward allowed when not upward-only");
+        let off = FlowDisplayOptions {
+            vertical_gate_mps: 0.0,
+            ..options
+        };
+        assert!(off.passes(250.0, 0.0), "gate 0 disables extraction");
+    }
+
+    #[test]
+    fn geo_region_filters_points_and_full_region_passes_everything() {
+        let options = FlowDisplayOptions {
+            region: GeoRegion { lon: (138.0, 138.5), lat: (34.0, 34.5) },
+            ..Default::default()
+        };
+        assert!(options.passes_geo(138.25, 34.25, 100.0, 0.0));
+        assert!(options.passes_geo(138.0, 34.0, 100.0, 0.0), "edges are inclusive");
+        assert!(!options.passes_geo(138.6, 34.25, 100.0, 0.0), "east of region");
+        assert!(!options.passes_geo(138.25, 33.9, 100.0, 0.0), "south of region");
+        assert!(!options.passes_geo(f32::NAN, 34.25, 100.0, 0.0), "non-finite rejected");
+        let full = FlowDisplayOptions::default();
+        assert!(full.region.is_full());
+        assert!(full.passes_geo(0.0, 0.0, 100.0, 0.0));
+        // 領域と深度バンドは AND で効く。
+        let both = FlowDisplayOptions {
+            depth_band: (0.0, 200.0),
+            ..options
+        };
+        assert!(both.passes_geo(138.25, 34.25, 100.0, 0.0));
+        assert!(!both.passes_geo(138.25, 34.25, 500.0, 0.0), "out of depth band");
+        assert!(!both.passes_geo(138.6, 34.25, 100.0, 0.0), "out of region");
+    }
+
+    #[test]
+    fn vertical_color_is_diverging_and_saturates() {
+        let up = vertical_color(0.002, 0.002);
+        let down = vertical_color(-0.002, 0.002);
+        let zero = vertical_color(0.0, 0.002);
+        assert!(up[0] > up[2], "upwelling must be warm");
+        assert!(down[2] > down[0], "downwelling must be cold");
+        assert_eq!(zero, NEUTRAL_GRAY);
+        assert_eq!(vertical_color(0.01, 0.002), up, "saturates at reference");
+    }
+
+    #[test]
+    fn speed_ramp_runs_blue_to_red() {
+        let slow = speed_color(0.0, 1.0);
+        let fast = speed_color(1.0, 1.0);
+        assert!(slow[2] > slow[0]);
+        assert!(fast[0] > fast[2]);
+        assert_eq!(speed_color(2.0, 1.0), fast, "clamped at reference");
+    }
+
+    #[test]
+    fn origin_color_runs_shallow_warm_to_deep_purple() {
+        let shallow = origin_depth_color(0.0, 3750.0);
+        let deep = origin_depth_color(3750.0, 3750.0);
+        assert!(shallow[0] > shallow[2], "shallow origin must be warm");
+        assert!(deep[2] > deep[0], "deep origin must be purple");
+        assert_eq!(origin_depth_color(99999.0, 3750.0), deep, "clamped at reference");
+        let middle = origin_depth_color(1875.0, 3750.0);
+        assert!(middle[0] > deep[0] && middle[0] < shallow[0], "monotonic ramp");
+    }
+
+    #[test]
+    fn plankton_ramp_runs_dark_to_bright_green() {
+        let low = plankton_color(0.0, 1.0);
+        let high = plankton_color(1.0, 1.0);
+        assert!(high[1] > low[1], "bloom must be brighter green");
+        assert!(high[0] > low[0], "bloom shifts toward yellow");
+        assert_eq!(plankton_color(9.0, 1.0), high, "clamped at reference");
+        let mid = plankton_color(0.5, 1.0);
+        assert!(mid[1] > low[1] && mid[1] < high[1], "monotonic green channel");
+    }
+
+    #[test]
+    fn plankton_gate_extracts_blooms_only() {
+        let options = FlowDisplayOptions { plankton_gate_mmol: 0.5, ..Default::default() };
+        assert!(options.passes_plankton(0.8));
+        assert!(!options.passes_plankton(0.2), "below threshold hidden");
+        assert!(!options.passes_plankton(f32::NAN));
+        let off = FlowDisplayOptions::default();
+        assert!(off.passes_plankton(0.0), "gate 0 disables extraction");
+    }
+}

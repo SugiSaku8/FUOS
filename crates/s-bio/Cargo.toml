@@ -1,0 +1,13 @@
+[package]
+name = "s-bio"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "s_bio"
+path = "src/lib.rs"
+
+# Pure-CPU NPZ plankton model. No external dependencies: the numerics
+# (MPRK22 reactions + finite-volume MC/SSP-RK3 advection + Strang splitting)
+# are implemented here so they can be unit-tested in isolation.
+[dependencies]

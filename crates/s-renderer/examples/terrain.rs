@@ -241,6 +241,7 @@ fn main() -> Result<()> {
     pollster::block_on(run())
 }
 
+#[allow(deprecated)] // winit 0.30 legacy bootstrap; migration to ApplicationHandler is a separate refactor.
 async fn run() -> Result<()> {
     // --------------------------------------------------
     // 1. ウィンドウ
@@ -392,7 +393,7 @@ async fn run() -> Result<()> {
     let max_vertices = seeds.len() * ((PARTICLE_TRAIL_POINTS - 1) * 2 + 6);
 
     let mut gpu_flow = GpuFlowMesh::with_capacity(renderer.device(), max_vertices);
-    let mut gpu_particle_dots = GpuFlowMesh::with_capacity(renderer.device(), seeds.len());
+    let gpu_particle_dots = GpuFlowMesh::with_capacity(renderer.device(), seeds.len());
     let mut camera_controller = CameraController::new();
 
     println!("Flow seeds: {}", seeds.len());
@@ -447,7 +448,7 @@ async fn run() -> Result<()> {
                 let flow_vertices = particles.vertices();
 
                 // 軌跡と粒子マーカーをGPUへ転送する。
-                if !gpu_flow.update_vertices(renderer.queue(), &flow_vertices) {
+                if !gpu_flow.update_vertices(renderer.device(), renderer.queue(), &flow_vertices) {
                     eprintln!(
                         "Flow vertex buffer capacity exceeded: {} vertices",
                         flow_vertices.len()

@@ -51,6 +51,14 @@ impl FlowPipeline {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: false,
+                // 流線は海底地形で遮蔽する（LessEqual）。これで水槽が
+                // 固体として見え、地形の裏側の流線が地形の上に透けて
+                // 「水槽の外を流れる」ように見えるアーティファクトを防ぐ。
+                // 海面は半透明で深度を書き込まないため、水中の流線が
+                // 海面に隠れることはない。以前の「流線が見えない」問題は
+                // 軌跡がサブピクセル長だったことが原因で、見た目歩幅の
+                // 正規化（flow_generator）で解決済み。Always（常に最前面）
+                // は海底に潜り込んだ流線まで地形の上に描いてしまうため使わない。
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),

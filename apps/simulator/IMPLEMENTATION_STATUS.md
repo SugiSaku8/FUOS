@@ -13,11 +13,12 @@ This file distinguishes implemented numerical changes from features that are sti
 - Added latitude-dependent Coriolis rotation using an exact horizontal-velocity rotation for the Coriolis-only substep.
 - Added a quadratic bottom-drag approximation on deepest wet cells.
 - Added a wet-cell mask to velocity, divergence, pressure and pressure-gradient processing. The current data builder's `(T,S)=(0,0)` land/sub-bottom marker is used to build this mask.
-- Replaced the simulator's hard-coded synthetic inflow with a fixed boundary sampled from the input velocity field. The legacy synthetic boundary remains only for standalone solver examples.
+- Replaced the simulator's hard-coded synthetic inflow with fixed boundaries sampled from the input velocity field on **all four lateral faces** (west, east, south, north), restored before and after the pressure projection on both the Metal and CPU backends. This preserves the Kuroshio inflow through the south/west faces into Suruga Bay instead of only the eastern outflow face. The legacy synthetic boundary (corrected to a south-west north-eastward inflow) remains only for standalone solver examples.
 - Added SSP-RK2 integration for the momentum-advection term and CFL-based momentum subcycling. Scalar transport now also subcycles for advective/diffusive stability.
 - Added configurable horizontal/vertical background viscosity and bottom-drag coefficient.
 - Added a CPU reference backend (`s-cpu`) with the same equation-of-state function, Coriolis rotation, advection integrator, bottom drag, wet mask and variable-density pressure projection; select it with `--cpu`.
 - Encoded pressure Jacobi passes in one Metal command buffer, avoiding a CPU/GPU wait after every iteration.
+- Confined streamline particles to the rendered GEBCO water column (`Seafloor` sampler + `FlowParticleSystem::with_seafloor`): segments heading into the fine seafloor/land are rejected (endpoints plus interior samples) and the particle respawns at its origin. Restored the flow depth test to `LessEqual` so terrain occludes streamlines and the tank reads as solid. This removes the visualization artifact where streamlines appeared to flow out of the tank through the seabed/land; it does not alter the velocity data or the solver. See `docs/STREAMLINE_TANK_CONFINEMENT_FIX.md`.
 
 ## Important remaining gaps
 
@@ -25,7 +26,7 @@ This is still **not a ROMS-equivalent model**. The code is a lightweight colloca
 
 1. A terrain-following curvilinear Arakawa C-grid, metric terms and conservative fluxes.
 2. Prognostic free-surface elevation and barotropic/baroclinic mode splitting.
-3. A validated open-boundary radiation/nudging scheme and time-varying HYCOM/observational forcing. The currently prescribed boundary is fixed to the initial data face.
+3. A validated open-boundary radiation/nudging scheme and time-varying HYCOM/observational forcing. The currently prescribed boundaries are fixed to the initial data on all four lateral faces.
 4. A turbulence closure such as GLS or K-profile parameterization, with calibrated vertical mixing.
 5. Full bathymetry-aware face masks and consistent finite-volume fluxes at coastlines. The present mask reduces land leakage but is not a complete wetting/drying or C-grid coastline treatment.
 6. TEOS-10 thermodynamics (including Absolute Salinity, Conservative Temperature and pressure-dependent Gibbs-function properties). EOS-80 is used here as an approximation.
@@ -93,3 +94,16 @@ The editing environment used to prepare this stage has no Rust toolchain and no 
 - `input.terrain_source` now names the public terrain source (NetCDF or GeoTIFF); `input.terrain_output` names the generated SNC grid consumed by the simulator.
 - Projected or rotated GeoTIFF inputs are automatically clipped/reprojected to EPSG:4326 using native GDAL `gdalwarp`; install with `brew install gdal`. No Python scripts or runtime dependencies are part of the project.
 - Added tests for objective-to-variable selection. Rust compilation and live HYCOM requests remain unverified in this environment because `cargo`/`rustc` are unavailable.
+
+
+## Viewer observation modes and control panel (added)
+
+- Added four streamline/particle observation modes (neutral current, temperature anomaly, vertical-velocity/upwelling diverging color, horizontal speed) selectable live from the control panel or main-window keys `1`-`4`.
+- Added a live **depth band** filter: only streamlines within a chosen shallow/deep depth range are drawn, changeable during the simulation display. Presets (all / surface / middle / deep) are provided. Out-of-band trail segments and markers are hidden; particles keep advecting faithfully.
+- Added display-only **upwelling emphasis and extraction**: a vertical-motion boost (1-200x, applied only to the rendered trajectory, never to the solver), a `|w|` threshold gate (0-10 mm/s), and an upward-only option. Current-field max up/down `w` is shown as a read-only diagnostic.
+- Added a **vertical section curtain** (constant-longitude or constant-latitude plane) rendering in-plane flow vectors as arrows, colored by `w` / temperature / speed, with a 500 m depth-tick frame. Upward arrows reveal upwelling limbs.
+- Expanded the former Time Finder window into a full **control panel** (egui core rendered through a small custom wgpu pipeline; no egui-wgpu/egui-winit version coupling): status bar, observation modes with legends, depth band, upwelling controls, section controls, streamline count/trail length, ocean/contour toggles, timeline scrubbing, display pause/resume (`P`), and jump-to-latest. Japanese labels use a macOS system font loaded at startup.
+- Trail points now carry depth, `w`, speed and temperature anomaly so filtering and coloring are applied at draw time and respond instantly to mode/band changes.
+- All of these are **visualization-only**: the Metal/CPU solvers, input data and boundary conditions are unchanged. See `docs/VIEWER_MODES_AND_CONTROL_PANEL.md`.
+- Added `egui = "0.33"` (core only, MSRV Rust 1.88), coexisting with the existing wgpu 26 / winit 0.30.
+- Rust compilation and the Metal runtime were not run in this editing environment; verify with `cargo test -p s-renderer`, `cargo test -p simulator`, `cargo check --workspace`, and `cargo run --release -p simulator -- --metal --fresh` on the target Mac.

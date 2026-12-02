@@ -1,25 +1,33 @@
 use anyhow::{Context, Result, ensure};
 use s_field::Coordinates;
 use s_renderer::{
-    GeoBounds, GeoConverter, GpuFlowMesh, HeightMap, Renderer, TerrainMesh, TerrainVertex,
+    GeoBounds, GeoConverter, GeoRegion, GpuFlowMesh, HeightMap, Renderer, TerrainMesh, TerrainVertex,
+    build_plankton_surface_vertices, build_section_fill_vertices, build_section_vertices,
     camera_controller::CameraController, contour::generate_bathymetry_contours_with_scale,
-    flow_generator::FlowParticleSystem, terrain::OceanSurfaceMesh,
+    flow_generator::{FlowParticleSystem, Seafloor}, terrain::OceanSurfaceMesh,
+    upwelling::{build_hotspot_vertices, find_hotspots_within, vertical_w_profile_within},
 };
+use s_bio::{BioGrid, BioModel, BioParams};
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 use winit::{
-    dpi::PhysicalSize,
-    event::{ElementState, Event, MouseButton, WindowEvent},
+    event::{ElementState, Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
     window::WindowAttributes,
 };
 
 use crate::{
-    config::Config, dataset::TerrainData, engine::SimulationEngine, time_finder::TimeFinder,
+    config::Config,
+    dataset::TerrainData,
+    engine::SimulationEngine,
+    time_finder::TimeFinder,
+    view_state::{ChlObservationInfo, PanelStats, PlanktonSource, Playback, TimelineInfo, ViewMode, ViewState},
 };
 
 struct SimulationSnapshot {
@@ -110,6 +118,10 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     let bounds = bounds_of(&terrain);
     let heightmap = HeightMap::new(terrain.width, terrain.height, terrain.bathymetry.clone());
 
+    // 粒子を描画地形の水柱に拘束するための海底サンプラー。
+    let seafloor = Seafloor::from_axes(&terrain.longitude, &terrain.latitude, &terrain.bathymetry)
+        .context("地形データから海底サンプラーを構築できません")?;
+
     let event_loop = EventLoop::new()?;
     let window = Arc::new(event_loop.create_window(
         WindowAttributes::default().with_title("Suruga Ocean Simulator — Live Simulation"),
@@ -117,21 +129,114 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     let time_window = Arc::new(
         event_loop.create_window(
             WindowAttributes::default()
-                .with_title("SOS 時間ファインダー")
-                .with_inner_size(PhysicalSize::new(820, 250)),
+                .with_title("SOS コントロールパネル")
+                .with_inner_size(winit::dpi::LogicalSize::new(920.0, 700.0)),
         )?,
     );
-    // The time finder is an independent, visible top-level window.
     time_window.set_visible(true);
     let mut time_finder = pollster::block_on(TimeFinder::new(time_window.clone()))?;
     let main_window_id = window.id();
     let time_window_id = time_window.id();
-    let mut time_cursor_x = 0.0_f64;
-    let mut time_cursor_y = 0.0_f64;
-    let mut options_open = false;
-    let mut show_temperature = true;
-    let mut flow_fraction = 1.0_f32;
-    let mut flow_slider_dragging = false;
+
+    let coordinates = engine
+        .field()
+        .velocity()
+        .coordinates()
+        .context("初期海流場に座標がありません")?
+        .clone();
+    let max_depth_m = coordinates.depth().iter().copied().fold(0.0_f32, f32::max).max(1.0);
+
+    // 表層プランクトン NPZ モデル（表示専用・海流に駆動される診断）。
+    // 海底は描画地形（GEBCO）を HYCOM 水柱中心でサンプルして使い、
+    // 粒子の水槽拘束と同じ陸海マスクにする。ソルバー・データは不変。
+    let mut bio_seabed = Vec::with_capacity(coordinates.width() * coordinates.height());
+    for &lat in coordinates.latitude() {
+        for &lon in coordinates.longitude() {
+            bio_seabed.push(seafloor.elevation_at(lon, lat));
+        }
+    }
+    let bio_grid = BioGrid::new(
+        coordinates.longitude().to_vec(),
+        coordinates.latitude().to_vec(),
+        coordinates.depth().to_vec(),
+        bio_seabed,
+    );
+    let bio_len = bio_grid.len();
+    let mut bio = BioModel::new(bio_grid, BioParams::default());
+    // 表層 P の初期場を衛星クロロフィル観測でアンカーする（表示専用）。
+    // 取得・読み込みは HYCOM と同じく設定ファイル駆動:
+    // input.observations.chlorophyll.file（明示パス）→ runs/<case>/observations/chl_*.csv。
+    // 換算係数・背景値・最近傍半径も設定から供給される（すべて仮定）。
+    let anchor_options = config.chlorophyll().map(|chl| s_bio::AnchorOptions {
+        mg_to_mmol_n: s_bio::chl_conversion_from_c_chl(chl.c_chl_g_g),
+        background_mg_m3: chl.background_mg_m3,
+        nearest_radius_deg: chl.nearest_radius_deg,
+    }).unwrap_or_default();
+    let c_chl_ratio = config.chlorophyll().map(|chl| chl.c_chl_g_g).unwrap_or(50.0);
+    let chl_observation = load_chl_observation(&config);
+    let mut chl_info: Option<ChlObservationInfo> = None;
+    if let Some((obs, file)) = &chl_observation {
+        let report = bio.anchor_surface_chl_with(obs, coordinates.longitude(), coordinates.latitude(), anchor_options);
+        let fraction = if report.water_columns > 0 {
+            report.anchored_columns as f32 / report.water_columns as f32
+        } else {
+            0.0
+        };
+        println!("[プランクトン] 衛星クロロフィル観測で表層 P をアンカー: {}", obs.source);
+        println!(
+            "          時刻 {} / 期間 {} / アンカー {}/{} 水柱 ({:.0}%)",
+            obs.time, obs.window, report.anchored_columns, report.water_columns, fraction * 100.0
+        );
+        println!(
+            "          観測平均 {:.2} / 最大 {:.2} mg/m³。以深は仮定プロファイル・N/Z はモデル値。ファイル: {}",
+            report.mean_chl_mg_m3, report.max_chl_mg_m3, file
+        );
+        chl_info = Some(ChlObservationInfo {
+            source: obs.source.clone(),
+            time: obs.time.clone(),
+            window: obs.window.clone(),
+            file: file.clone(),
+            anchored_fraction: fraction,
+            mean_chl_mg_m3: report.mean_chl_mg_m3,
+            max_chl_mg_m3: report.max_chl_mg_m3,
+            mg_to_mmol_n: anchor_options.mg_to_mmol_n as f32,
+            c_chl_g_g: c_chl_ratio as f32,
+        });
+    } else {
+        println!("[プランクトン] 観測ファイルなし（input.observations.chlorophyll.file または runs/<case>/observations/chl_*.csv）。\
+            `cargo run -p simulator -- get --chlorophyll` で取得できます。純 NPZ モデル値を表示します。");
+    }
+    // 毎フレームの f32→f64 変換用バッファ（再確保を避ける）。
+    let mut bio_u = vec![0.0_f64; bio_len];
+    let mut bio_v = vec![0.0_f64; bio_len];
+    let mut bio_w = vec![0.0_f64; bio_len];
+
+    // コントロールパネルと共有する表示状態（すべて表示のみ）。
+    let mut view = ViewState::new(
+        max_depth_m,
+        (bounds.lon_min, bounds.lon_max),
+        (bounds.lat_min, bounds.lat_max),
+        config.render.particle_trail_points,
+        config.render.show_ocean_surface,
+        config.render.show_bathymetry_contours,
+    );
+    let mut stats = PanelStats::default();
+    // 描画地形（GEBCO）の最大水深を記録（地形のみビューの auto_depth に使う）。
+    let seabed_max_depth = heightmap
+        .data
+        .iter()
+        .filter(|&&e| e.is_finite() && e < 0.0)
+        .map(|&e| -e)
+        .fold(0.0_f32, f32::max)
+        .max(1.0);
+    view.set_seabed_max_depth(seabed_max_depth);
+    // 観測が無ければ純 NPZ へフォールバック（パネルの選択肢も無効化される）。
+    if chl_observation.is_none() {
+        view.plankton_source = PlanktonSource::Npz;
+    }
+    stats.chl = chl_info;
+    let mut last_plankton_source = view.plankton_source;
+
     let mut history: VecDeque<(u64, f64, s_field::OceanField)> = VecDeque::new();
 
     let terrain_mesh = TerrainMesh::from_heightmap_with_scale(
@@ -171,12 +276,6 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     println!("Bathymetry contours: {} vertices", contour_vertices.len());
 
     let converter = GeoConverter::new(bounds, config.grid.world_scale);
-    let coordinates = engine
-        .field()
-        .velocity()
-        .coordinates()
-        .context("初期海流場に座標がありません")?
-        .clone();
     let all_seeds = generate_seeds(
         &coordinates,
         &bounds,
@@ -188,15 +287,13 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
         !all_seeds.is_empty(),
         "海底地形と海流格子が重なる領域に粒子の開始点がありません"
     );
-    let seeds = select_seed_subset(&all_seeds, config.render.flow_line_count);
-    let seed_points = seeds.clone();
-    let mut active_seeds = seed_points.clone();
-    let last_flow_count = active_seeds.len();
-    let mut particles = FlowParticleSystem::new_with_vertical_scale(
-        &active_seeds,
-        config.render.particle_trail_points,
-        config.grid.terrain_vertical_scale,
-    );
+    let seed_points = select_seed_subset(&all_seeds, config.render.flow_line_count);
+    let mut active_seeds = band_seeds(&seed_points, view.flow_fraction, view.depth_band, coordinates.depth(), view.region());
+    let mut particles = make_particles(&active_seeds, &config, &seafloor, view.region());
+    particles.set_max_trail_points(view.trail_points);
+    let mut last_revision = view.particles_revision;
+    let mut last_trail = view.trail_points;
+
     let initial_step = engine.step();
     let initial_time = engine.time_seconds();
     let initial_field = engine.snapshot();
@@ -221,17 +318,21 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     );
     let snapshot_interval = config.simulation.steps_per_frame.max(1) as u64 * 10;
     let render_delay = Duration::from_secs(3);
-    let max_vertices = seeds.len() * ((config.render.particle_trail_points - 1) * 2 + 6);
+    let max_vertices = seed_points.len() * ((config.render.particle_trail_points.max(96) - 1) * 2 + 6);
     let mut gpu_flow = GpuFlowMesh::with_capacity(renderer.device(), max_vertices);
-    let gpu_particle_dots = GpuFlowMesh::with_capacity(renderer.device(), seeds.len());
+    let gpu_particle_dots = GpuFlowMesh::with_capacity(renderer.device(), seed_points.len());
+    let mut gpu_section = GpuFlowMesh::with_capacity(renderer.device(), 8192);
+    let mut gpu_section_fill = GpuFlowMesh::with_capacity(renderer.device(), 16384);
+    let mut gpu_hotspots = GpuFlowMesh::with_capacity(renderer.device(), 4096);
     let mut camera_controller = CameraController::new();
     println!(
         "Flow seeds: {} / configured maximum: {}, depth levels: {}",
-        seeds.len(),
+        active_seeds.len(),
         config.render.flow_line_count,
         coordinates.depth_levels()
     );
     println!("[6/7] 計算スレッドと描画を分離して起動します（描画遅延3秒 / 最大100 FPS）");
+    println!("      コントロールパネル: 観測モード(1-6) / 地形のみ(B) / PNG保存(F) / 湧昇解除(0) / 表示領域(Rで全域) / 深度バンド / 湧昇抽出 / 湧昇中心 / w(z)プロファイル / 鉛直断面 / プランクトン / タイムライン");
 
     let mut last_frame = Instant::now();
     let mut next_frame = Instant::now();
@@ -239,6 +340,8 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     let mut report_elapsed = 0.0_f32;
     let mut report_frames = 0_u64;
     let mut title_elapsed = 0.0_f32;
+    // パネル／キー F からの PNG 保存要求（メイン描画で消費）。
+    let mut pending_capture = false;
 
     event_loop.run(move |event, target| {
         match event {
@@ -256,7 +359,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 window_id,
                 event: WindowEvent::CloseRequested,
             } if window_id == time_window_id => {
-                // Closing the finder only hides the auxiliary view; simulation continues.
+                // パネルを閉じても補助窓を隠すだけ。シミュレーションは続く。
                 time_window.set_visible(false);
             }
             Event::WindowEvent {
@@ -280,85 +383,45 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
             }
             Event::WindowEvent {
                 window_id,
-                event: WindowEvent::CursorMoved { position, .. },
+                event: WindowEvent::RedrawRequested,
             } if window_id == time_window_id => {
-                time_cursor_x = position.x;
-                time_cursor_y = position.y;
-                if options_open && flow_slider_dragging {
-                    let width = time_window.inner_size().width.max(1) as f64;
-                    let nx = (position.x / width * 2.0 - 1.0) as f32;
-                    flow_fraction =
-                        (((nx + 0.60) / 1.42).clamp(0.0, 1.0) * 0.95 + 0.05).clamp(0.05, 1.0);
-                    let desired = ((seed_points.len() as f32 * flow_fraction).round() as usize)
-                        .clamp(1, seed_points.len().max(1));
-                    active_seeds = select_seed_subset(&seed_points, desired);
-                    particles = FlowParticleSystem::new_with_vertical_scale(
-                        &active_seeds,
-                        config.render.particle_trail_points,
-                        config.grid.terrain_vertical_scale,
-                    );
+                let timeline = TimelineInfo {
+                    history_len: history.len(),
+                    start_time: history.front().map(|(_, t, _)| *t).unwrap_or(0.0),
+                    end_time: history.back().map(|(_, t, _)| *t).unwrap_or(config.simulation.duration_seconds),
+                    displayed_time,
+                    max_time: config.simulation.duration_seconds.max(1.0),
+                    delay_seconds: render_delay.as_secs_f32(),
+                };
+                let actions = time_finder.draw(&mut view, &stats, &timeline);
+
+                // PNG 保存要求はメイン描画フレームで処理する。
+                if actions.capture_png {
+                    pending_capture = true;
                 }
-            }
-            Event::WindowEvent {
-                window_id,
-                event:
-                    WindowEvent::MouseInput {
-                        state: ElementState::Released,
-                        button: MouseButton::Left,
-                        ..
-                    },
-            } if window_id == time_window_id => {
-                flow_slider_dragging = false;
-            }
-            Event::WindowEvent {
-                window_id,
-                event:
-                    WindowEvent::MouseInput {
-                        state: ElementState::Pressed,
-                        button: MouseButton::Left,
-                        ..
-                    },
-            } if window_id == time_window_id => {
-                let size = time_window.inner_size();
-                let width = size.width.max(1) as f64;
-                let height = size.height.max(1) as f64;
-                let nx = (time_cursor_x / width * 2.0 - 1.0) as f32;
-                let ny = (1.0 - time_cursor_y / height * 2.0) as f32;
-                if nx >= 0.50 && ny >= 0.56 {
-                    options_open = !options_open;
-                } else if options_open
-                    && (-0.94..=-0.78).contains(&nx)
-                    && (0.24..=0.48).contains(&ny)
-                {
-                    show_temperature = !show_temperature;
-                    println!(
-                        "OPTIONS: 温度可視化 {}",
-                        if show_temperature { "ON" } else { "OFF" }
-                    );
-                } else if options_open
-                    && (-0.64..=0.86).contains(&nx)
-                    && (0.24..=0.48).contains(&ny)
-                {
-                    flow_slider_dragging = true;
-                    flow_fraction =
-                        (((nx + 0.60) / 1.42).clamp(0.0, 1.0) * 0.95 + 0.05).clamp(0.05, 1.0);
-                    let desired = ((seed_points.len() as f32 * flow_fraction).round() as usize)
-                        .clamp(1, seed_points.len().max(1));
-                    active_seeds = select_seed_subset(&seed_points, desired);
-                    particles = FlowParticleSystem::new_with_vertical_scale(
-                        &active_seeds,
-                        config.render.particle_trail_points,
-                        config.grid.terrain_vertical_scale,
-                    );
-                    println!(
-                        "OPTIONS: 流線 {}本 / 全{}本",
-                        last_flow_count,
-                        seed_points.len()
-                    );
-                } else if ny >= -0.82 && ny <= -0.38 && nx >= -0.96 && nx <= 0.96 {
+
+                // 深度バンド・流線本数・表示領域の変更 → 粒子を再構築。
+                if view.particles_revision != last_revision {
+                    active_seeds = band_seeds(&seed_points, view.flow_fraction, view.depth_band, coordinates.depth(), view.region());
+                    particles = make_particles(&active_seeds, &config, &seafloor, view.region());
+                    last_revision = view.particles_revision;
+                    last_trail = usize::MAX; // 軌跡長も再適用する
+                }
+                if view.trail_points != last_trail {
+                    particles.set_max_trail_points(view.trail_points);
+                    last_trail = view.trail_points;
+                }
+
+                // タイムラインシーク / 最新へのジャンプ。
+                let seek_index = if actions.seek_latest {
+                    history.len().checked_sub(1)
+                } else {
+                    actions.seek_fraction.map(|fraction| {
+                        ((history.len().saturating_sub(1)) as f64 * fraction as f64).round() as usize
+                    })
+                };
+                if let Some(index) = seek_index {
                     if history.len() > 1 {
-                        let fraction = (time_cursor_x / width).clamp(0.0, 1.0);
-                        let index = ((history.len() - 1) as f64 * fraction).round() as usize;
                         if let Some((step, time, field)) =
                             history.get(index).map(|(s, t, f)| (*s, *t, (*f).clone()))
                         {
@@ -375,33 +438,55 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                             displayed_time = time;
                             latest_computed_step = step;
                             latest_computed_time = time;
-                            particles = FlowParticleSystem::new_with_vertical_scale(
-                                &active_seeds,
-                                config.render.particle_trail_points,
-                                config.grid.terrain_vertical_scale,
-                            );
+                            particles = make_particles(&active_seeds, &config, &seafloor, view.region());
+                            particles.set_max_trail_points(view.trail_points);
+                            // 生物状態は海流履歴に同期しないので、シーク時は初期化して
+                            // 新しい流場からブルームを育て直す（表示専用の診断）。
+                            bio.reset();
+                            stats.bio_history.clear();
+                            stats.bio = bio.stats();
+                            view.playback = Playback::Live;
                             println!("Time Finder: seek to step={} t={:.3}s", step, time);
                         }
                     }
                 }
-            }
-            Event::WindowEvent {
-                window_id,
-                event: WindowEvent::RedrawRequested,
-            } if window_id == time_window_id => {
-                let max_time = config.simulation.duration_seconds.max(1.0);
-                let history_start = history.front().map(|(_, t, _)| *t).unwrap_or(0.0);
-                let history_end = history.back().map(|(_, t, _)| *t).unwrap_or(max_time);
-                let span = (history_end - history_start).max(1.0e-9);
-                time_finder.render(
-                    ((displayed_time - history_start) / span) as f32,
-                    history.len(),
-                    displayed_time,
-                    max_time,
-                    options_open,
-                    show_temperature,
-                    flow_fraction,
-                );
+
+                // パネルの「生物をリセット」ボタン（アンカー済みなら観測初期場へ戻る）。
+                if actions.bio_reset {
+                    bio.reset();
+                    stats.bio_history.clear();
+                    stats.bio = bio.stats();
+                }
+
+                // プランクトンのデータソース切替（初期場を再構築）。
+                if view.plankton_source != last_plankton_source {
+                    match view.plankton_source {
+                        PlanktonSource::Npz => bio.clear_anchor(),
+                        PlanktonSource::Observation | PlanktonSource::NpzAnchored => {
+                            if let Some((obs, _)) = &chl_observation {
+                                let report = bio.anchor_surface_chl_with(
+                                    obs,
+                                    coordinates.longitude(),
+                                    coordinates.latitude(),
+                                    anchor_options,
+                                );
+                                if let Some(info) = stats.chl.as_mut() {
+                                    info.anchored_fraction = if report.water_columns > 0 {
+                                        report.anchored_columns as f32 / report.water_columns as f32
+                                    } else {
+                                        0.0
+                                    };
+                                }
+                            } else {
+                                bio.clear_anchor();
+                                view.plankton_source = PlanktonSource::Npz;
+                            }
+                        }
+                    }
+                    stats.bio_history.clear();
+                    stats.bio = bio.stats();
+                    last_plankton_source = view.plankton_source;
+                }
             }
             Event::WindowEvent {
                 window_id,
@@ -436,38 +521,79 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         delay_queue.pop_front();
                     }
                 }
-                while delay_queue
-                    .front()
-                    .map(|snapshot| snapshot.published_at.elapsed() >= render_delay)
-                    .unwrap_or(false)
-                {
-                    if let Some(snapshot) = delay_queue.pop_front() {
-                        displayed_step = snapshot.step;
-                        displayed_time = snapshot.time_seconds;
-                        displayed_field = snapshot.field;
+                // 表示停止中はスナップショットを適用しない（計算は裏で継続）。
+                if view.playback == Playback::Live {
+                    while delay_queue
+                        .front()
+                        .map(|snapshot| snapshot.published_at.elapsed() >= render_delay)
+                        .unwrap_or(false)
+                    {
+                        if let Some(snapshot) = delay_queue.pop_front() {
+                            displayed_step = snapshot.step;
+                            displayed_time = snapshot.time_seconds;
+                            displayed_field = snapshot.field;
+                        }
                     }
                 }
-                if show_temperature {
-                    particles.update_with_temperature_and_disappear_speed(
-                        displayed_field.velocity(),
-                        displayed_field.temperature().field().as_slice(),
-                        &converter,
-                        wall_dt.min(0.05),
-                        config.render.particle_speed_multiplier,
-                        displayed_time,
-                        config.render.particle_disappear_speed_mps,
+
+                let terrain_only = view.terrain_only();
+                view.sync_bathymetry_depth();
+                renderer.set_terrain_style(view.terrain_style());
+                renderer.set_background(view.scene_background());
+
+                let temperature_slice = displayed_field.temperature().field().as_slice();
+
+                // 地形のみモードでは動的オーバーレイ（流線・粒子・断面・プランクトン）を
+                // 描かない。計算スレッドは裏で継続する。
+                let mut flow_vertices_len = 0usize;
+                let mut section_arg: Option<&GpuFlowMesh> = None;
+                let mut section_fill_arg: Option<&GpuFlowMesh> = None;
+                let mut hotspot_arg: Option<&GpuFlowMesh> = None;
+                if !terrain_only {
+                // NPZ プランクトンモデルを表示中の海流で進める（表示専用）。
+                // 生物時間 = 実時間 × 加速倍率。表示停止中は生物時間も止める。
+                // 「衛星観測（固定）」ソースでは時間発展させない（スナップショット表示）。
+                bio.params.reaction.vmax_per_day = view.bio_growth_per_day as f64;
+                bio.params.reaction.gmax_per_day = view.bio_grazing_per_day as f64;
+                bio.params.sink_m_per_day = view.bio_sink_m_per_day as f64;
+                if view.plankton_source != PlanktonSource::Observation
+                    && view.bio_enabled
+                    && view.playback == Playback::Live
+                    && view.bio_time_scale > 0.0
+                {
+                    let velocity = displayed_field.velocity();
+                    let (us, vs, ws) = (
+                        velocity.u().as_slice(),
+                        velocity.v().as_slice(),
+                        velocity.w().as_slice(),
                     );
-                } else {
-                    particles.update_with_disappear_speed(
+                    if us.len() == bio_len && vs.len() == bio_len && ws.len() == bio_len {
+                        for i in 0..bio_len {
+                            bio_u[i] = us[i] as f64;
+                            bio_v[i] = vs[i] as f64;
+                            bio_w[i] = ws[i] as f64;
+                        }
+                        let dt_bio = wall_dt.min(0.05) as f64 * view.bio_time_scale as f64;
+                        bio.step(dt_bio, &bio_u, &bio_v, &bio_w);
+                    }
+                }
+                let plankton_field = bio.p_f32();
+                particles.set_plankton(&plankton_field);
+
+                if view.playback == Playback::Live {
+                    particles.update_styled(
                         displayed_field.velocity(),
+                        temperature_slice,
                         &converter,
                         wall_dt.min(0.05),
                         config.render.particle_speed_multiplier,
                         displayed_time,
                         config.render.particle_disappear_speed_mps,
+                        &view.flow_options(),
                     );
                 }
                 let flow_vertices = particles.vertices();
+                flow_vertices_len = flow_vertices.len();
                 if !gpu_flow.update_vertices(renderer.device(), renderer.queue(), &flow_vertices) {
                     eprintln!(
                         "Flow vertex capacity exceeded: {} > {}",
@@ -475,9 +601,76 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         max_vertices
                     );
                 }
+
+                // 鉛直断面カーテン（湧昇観察用の表示オーバーレイ）。
+                // 背景ヒートマップ（半透明の面）と流向矢印を重ねて描く。
+                section_arg = if view.section.enabled {
+                    let section_options = view.section_options();
+                    let section_vertices = build_section_vertices(
+                        displayed_field.velocity(),
+                        temperature_slice,
+                        &converter,
+                        Some(&seafloor),
+                        config.grid.terrain_vertical_scale,
+                        displayed_time,
+                        &section_options,
+                    );
+                    gpu_section.update_vertices(renderer.device(), renderer.queue(), &section_vertices);
+                    if section_vertices.is_empty() { None } else { Some(&gpu_section) }
+                } else {
+                    None
+                };
+
+                // 半透明 TriangleList オーバーレイ: 断面背景ヒートマップと
+                // 表層プランクトン P ヒートマップを同じバッファ・パスで描く。
+                let mut fill_vertices = Vec::new();
+                if view.section.enabled && view.section.fill {
+                    fill_vertices.extend(build_section_fill_vertices(
+                        displayed_field.velocity(),
+                        temperature_slice,
+                        &converter,
+                        Some(&seafloor),
+                        config.grid.terrain_vertical_scale,
+                        displayed_time,
+                        &view.section_options(),
+                    ));
+                }
+                if view.show_plankton_map {
+                    fill_vertices.extend(build_plankton_surface_vertices(
+                        &plankton_field,
+                        &coordinates,
+                        &converter,
+                        Some(&seafloor),
+                        config.grid.terrain_vertical_scale,
+                        view.plankton_map_depth_m,
+                        view.region(),
+                        view.plankton_reference_mmol.max(0.01),
+                    ));
+                }
+                section_fill_arg = if fill_vertices.is_empty() {
+                    None
+                } else {
+                    gpu_section_fill.update_vertices(renderer.device(), renderer.queue(), &fill_vertices);
+                    Some(&gpu_section_fill)
+                };
+
+                // 湧昇中心の 3D マーカー（深海から上がる矢印柱）。
+                hotspot_arg = if view.show_hotspots && !stats.hotspots.is_empty() {
+                    let hotspot_vertices = build_hotspot_vertices(
+                        &stats.hotspots,
+                        &converter,
+                        config.grid.terrain_vertical_scale,
+                        view.depth_band.0,
+                        view.vertical_reference_mm_s.max(0.01) * 1.0e-3,
+                    );
+                    gpu_hotspots.update_vertices(renderer.device(), renderer.queue(), &hotspot_vertices);
+                    if hotspot_vertices.is_empty() { None } else { Some(&gpu_hotspots) }
+                } else {
+                    None
+                };
+                } // !terrain_only
+
                 camera_controller.update_with_dt(renderer.camera_mut(), wall_dt.min(0.05));
-                // Terrain is the only collision boundary. The camera can pass through
-                // the water surface and leave the terrain mesh into the surrounding air.
                 let camera = renderer.camera_mut();
                 let world_scale = config.grid.world_scale.max(1.0);
                 let inside_terrain = camera.position.x >= 0.0
@@ -496,6 +689,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         * config.grid.terrain_vertical_scale;
                     camera.position.y = camera.position.y.max(seabed_y + 250.0);
                 }
+
                 report_elapsed += wall_dt;
                 report_frames += 1;
                 title_elapsed += wall_dt;
@@ -513,48 +707,270 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         config.simulation.duration_seconds
                     ));
                     title_elapsed = 0.0;
+
+                    // 鉛直流の最大値（表示用の診断）。
+                    let w = displayed_field.velocity().w().as_slice();
+                    let mut max_up = 0.0_f32;
+                    let mut max_down = 0.0_f32;
+                    for &value in w {
+                        if value.is_finite() {
+                            if value > max_up { max_up = value; }
+                            if value < max_down { max_down = value; }
+                        }
+                    }
+                    stats.max_up_mm_s = max_up * 1000.0;
+                    stats.max_down_mm_s = max_down * 1000.0;
+
+                    // 湧昇中心と鉛直プロファイル（表示用の診断・約0.5秒ごと）。
+                    // 表示領域内の水柱だけを集計する。
+                    stats.hotspots = find_hotspots_within(
+                        displayed_field.velocity(),
+                        Some(&seafloor),
+                        view.depth_band,
+                        view.hotspot_count.clamp(1, 24),
+                        0.15,
+                        view.region(),
+                    );
+                    stats.w_profile =
+                        vertical_w_profile_within(displayed_field.velocity(), Some(&seafloor), view.region());
+
+                    // NPZ 統計と表層平均 P の時系列（表示用の診断）。
+                    stats.bio = bio.stats();
+                    stats.bio_history.push(stats.bio.surface_mean_p);
+                    if stats.bio_history.len() > 240 {
+                        stats.bio_history.remove(0);
+                    }
                 }
+                stats.displayed_step = displayed_step;
+                stats.computed_step = latest_computed_step;
+                stats.computed_time = latest_computed_time;
+                stats.finished = latest_computed_finished;
+                stats.flow_vertices = flow_vertices_len;
+                stats.band_seed_count = active_seeds.len();
                 if report_elapsed >= 2.0 {
+                    stats.fps = report_frames as f32 / report_elapsed;
                     println!(
                         "FPS: {:.1} | step: {} | sim t: {:.2}s / {:.2}s | flow vertices: {}",
-                        report_frames as f32 / report_elapsed,
+                        stats.fps,
                         displayed_step,
                         displayed_time,
                         config.simulation.duration_seconds,
-                        flow_vertices.len()
+                        flow_vertices_len
                     );
                     report_elapsed = 0.0;
                     report_frames = 0;
                 }
 
-                let ocean = if config.render.show_ocean_surface {
+                let ocean = if !terrain_only && config.render.show_ocean_surface && view.show_ocean_surface {
                     Some(&gpu_ocean)
                 } else {
                     None
                 };
-                let contours = if config.render.show_bathymetry_contours {
+                let contours = if terrain_only {
+                    if view.bathymetry.show_contour_lines { Some(&gpu_contours) } else { None }
+                } else if config.render.show_bathymetry_contours && view.show_contours {
                     Some(&gpu_contours)
                 } else {
                     None
                 };
-                if let Err(error) = renderer.render_with_ocean_and_particles(
+                let flow_arg = if terrain_only { None } else { Some(&gpu_flow) };
+                let dots_arg = if terrain_only { None } else { Some(&gpu_particle_dots) };
+
+                // PNG 保存（スライド用）。オフスクリーンへ同一シーンを描いて読み戻す。
+                if pending_capture {
+                    pending_capture = false;
+                    match renderer.capture_rgba(
+                        &gpu_terrain, ocean, contours, flow_arg, dots_arg,
+                        section_fill_arg, section_arg, hotspot_arg, None,
+                    ) {
+                        Ok((w, h, rgba)) => match save_capture_png(&config, displayed_step, w, h, &rgba) {
+                            Ok(path) => println!("PNG 保存: {} ({}×{})", path.display(), w, h),
+                            Err(error) => eprintln!("PNG 書き込みエラー: {error:#}"),
+                        },
+                        Err(error) => eprintln!("キャプチャエラー: {error:#}"),
+                    }
+                }
+
+                if let Err(error) = renderer.render_with_overlays(
                     &gpu_terrain,
                     ocean,
                     contours,
-                    Some(&gpu_flow),
-                    Some(&gpu_particle_dots),
+                    flow_arg,
+                    dots_arg,
+                    section_fill_arg,
+                    section_arg,
+                    hotspot_arg,
                     None,
                 ) {
                     eprintln!("Render error: {error:#}");
                 }
             }
-            Event::WindowEvent { window_id, event } if window_id == main_window_id => {
-                camera_controller.process(&event)
+            Event::WindowEvent { window_id, ref event } if window_id == time_window_id => {
+                time_finder.handle_event(event);
+            }
+            Event::WindowEvent { window_id, ref event } if window_id == main_window_id => {
+                // メイン窓のキーボードショートカット（表示のみ）。
+                if let WindowEvent::KeyboardInput { event: key_event, .. } = event {
+                    if key_event.state == ElementState::Pressed && !key_event.repeat {
+                        match key_event.physical_key {
+                            PhysicalKey::Code(KeyCode::Digit1) => view.set_mode(ViewMode::Neutral),
+                            PhysicalKey::Code(KeyCode::Digit2) => view.set_mode(ViewMode::Temperature),
+                            PhysicalKey::Code(KeyCode::Digit3) => view.set_mode(ViewMode::Upwelling),
+                            PhysicalKey::Code(KeyCode::Digit4) => view.set_mode(ViewMode::Speed),
+                            PhysicalKey::Code(KeyCode::Digit5) => view.set_mode(ViewMode::Origin),
+                            PhysicalKey::Code(KeyCode::Digit6) => view.set_mode(ViewMode::Plankton),
+                            PhysicalKey::Code(KeyCode::Digit0) => view.release_upwelling(),
+                            PhysicalKey::Code(KeyCode::KeyB) => view.set_bathymetry_enabled(!view.bathymetry.enabled),
+                            PhysicalKey::Code(KeyCode::KeyF) => pending_capture = true,
+                            PhysicalKey::Code(KeyCode::KeyR) => view.reset_region(),
+                            PhysicalKey::Code(KeyCode::KeyP) => view.toggle_playback(),
+                            _ => {}
+                        }
+                    }
+                }
+                camera_controller.process(event);
             }
             _ => {}
         }
     })?;
     Ok(())
+}
+
+/// 現在のメインビューを PNG として保存する（スライド用）。
+///
+/// 保存先は <output.root>/captures/sos_step<step>_<unixmillis>.png。
+/// RGBA8 をそのまま PNG に書く（BGRA サーフェスは capture_rgba 側で変換済み）。
+fn save_capture_png(config: &Config, step: u64, width: u32, height: u32, rgba: &[u8]) -> Result<PathBuf> {
+    let dir = config.output_root().join("captures");
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("キャプチャ保存ディレクトリを作成できません: {}", dir.display()))?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("sos_step{step}_{millis}.png"));
+    let file = std::fs::File::create(&path)
+        .with_context(|| format!("PNG ファイルを作成できません: {}", path.display()))?;
+    let writer = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().context("PNG ヘッダを書けません")?;
+    writer.write_image_data(rgba).context("PNG 画素データを書けません")?;
+    Ok(path)
+}
+
+/// 衛星クロロフィル観測を読み込む（設定ファイル駆動）。
+///
+/// 1. `input.observations.chlorophyll.enabled=false` なら読み込まない。
+/// 2. `file`（明示パス）が設定されていればそれを優先する。
+///    欠落・破損時は警告を出して自動探索へフォールバックする。
+/// 3. 出力ディレクトリの `observations/chl_*.csv` を名前順で探索し、
+///    最初に解析できたものを使う（従来の挙動）。
+fn load_chl_observation(config: &Config) -> Option<(s_bio::ChlObservation, String)> {
+    if let Some(chl) = config.input.observations.chlorophyll.as_ref() {
+        if !chl.enabled {
+            println!("[プランクトン] 設定で観測読み込みが無効です（input.observations.chlorophyll.enabled=false）。");
+            return None;
+        }
+        if let Some(file) = &chl.file {
+            let path = config.resolve(file);
+            if path.is_file() {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => match s_bio::ChlObservation::from_sos_csv(&text) {
+                        Ok(obs) => return Some((obs, path.display().to_string())),
+                        Err(error) => eprintln!("警告: 設定された観測ファイルを解析できません {}: {error}", path.display()),
+                    },
+                    Err(error) => eprintln!("警告: 設定された観測ファイルを読めません {}: {error}", path.display()),
+                }
+            } else {
+                eprintln!(
+                    "警告: 設定された観測ファイルがありません: {}。`cargo run -p simulator -- get --chlorophyll` で取得できます。",
+                    path.display()
+                );
+            }
+        }
+    }
+    let dir = config.output_root().join("observations");
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension().map(|ext| ext == "csv").unwrap_or(false)
+                && path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().starts_with("chl"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    candidates.sort();
+    for path in candidates {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        match s_bio::ChlObservation::from_sos_csv(&text) {
+            Ok(obs) => return Some((obs, path.display().to_string())),
+            Err(error) => eprintln!("警告: 観測ファイルを解析できません {}: {error}", path.display()),
+        }
+    }
+    None
+}
+
+/// 描画地形の水柱と表示領域に拘束した粒子システムを生成する。
+fn make_particles(seeds: &[[f32; 3]], config: &Config, seafloor: &Seafloor, region: GeoRegion) -> FlowParticleSystem {
+    FlowParticleSystem::new_with_vertical_scale(
+        seeds,
+        config.render.particle_trail_points,
+        config.grid.terrain_vertical_scale,
+    )
+    .with_seafloor(seafloor.clone())
+    .with_region(region)
+}
+
+/// 表示領域内で深度バンド内のシードを選び、流線本数の割合を適用する。
+/// バンド内にモデル層が無い場合は、最近傍層の水平分布をバンド中央深度へ
+/// 写して使う（流速はトリリニア補間されるため表示として正当）。
+fn band_seeds(
+    all: &[[f32; 3]],
+    fraction: f32,
+    band: (f32, f32),
+    model_depths: &[f32],
+    region: GeoRegion,
+) -> Vec<[f32; 3]> {
+    if all.is_empty() {
+        return Vec::new();
+    }
+    // 表示領域内のシードだけに絞り込む（狭い領域でも密度を保つため）。
+    let in_region: Vec<[f32; 3]> = all
+        .iter()
+        .copied()
+        .filter(|seed| region.contains(seed[0] as f64, seed[1] as f64))
+        .collect();
+    if in_region.is_empty() {
+        return Vec::new();
+    }
+    let mut pool: Vec<[f32; 3]> = in_region
+        .iter()
+        .copied()
+        .filter(|seed| seed[2] >= band.0 && seed[2] <= band.1)
+        .collect();
+    if pool.is_empty() {
+        let center = ((band.0 + band.1) * 0.5).clamp(band.0, band.1);
+        let level = model_depths
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - center).abs().total_cmp(&(b - center).abs()))
+            .unwrap_or(center);
+        pool = in_region
+            .iter()
+            .filter(|seed| (seed[2] - level).abs() < 0.5)
+            .map(|seed| [seed[0], seed[1], center])
+            .collect();
+        if pool.is_empty() {
+            pool = in_region.iter().map(|seed| [seed[0], seed[1], center]).collect();
+        }
+    }
+    let desired = ((pool.len() as f32 * fraction.clamp(0.05, 1.0)).round() as usize)
+        .clamp(1, pool.len());
+    select_seed_subset(&pool, desired)
 }
 
 fn select_seed_subset(seeds: &[[f32; 3]], desired: usize) -> Vec<[f32; 3]> {
@@ -564,8 +980,6 @@ fn select_seed_subset(seeds: &[[f32; 3]], desired: usize) -> Vec<[f32; 3]> {
     if desired >= seeds.len() {
         return seeds.to_vec();
     }
-    // Evenly distribute selected seeds across the full depth/area rather than
-    // merely truncating the list and biasing the display toward shallow cells.
     (0..desired)
         .map(|i| {
             let index = i.saturating_mul(seeds.len() - 1) / desired.saturating_sub(1).max(1);
@@ -575,26 +989,10 @@ fn select_seed_subset(seeds: &[[f32; 3]], desired: usize) -> Vec<[f32; 3]> {
 }
 
 fn bounds_of(terrain: &TerrainData) -> GeoBounds {
-    let lon_min = terrain
-        .longitude
-        .iter()
-        .copied()
-        .fold(f32::INFINITY, f32::min) as f64;
-    let lon_max = terrain
-        .longitude
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max) as f64;
-    let lat_min = terrain
-        .latitude
-        .iter()
-        .copied()
-        .fold(f32::INFINITY, f32::min) as f64;
-    let lat_max = terrain
-        .latitude
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max) as f64;
+    let lon_min = terrain.longitude.iter().copied().fold(f32::INFINITY, f32::min) as f64;
+    let lon_max = terrain.longitude.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let lat_min = terrain.latitude.iter().copied().fold(f32::INFINITY, f32::min) as f64;
+    let lat_max = terrain.latitude.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
     GeoBounds::new(lon_min, lon_max, lat_min, lat_max)
 }
 
@@ -609,10 +1007,6 @@ fn generate_seeds(
     let stride_x = stride_x.max(1);
     let stride_y = stride_y.max(1);
 
-    // Every model depth layer (configured at 250 m intervals) gets its own seeds.
-    // Add one seed at the centre of every horizontal grid cell as well as the
-    // existing grid nodes: this nearly doubles streamline coverage without the
-    // 4x particle cost of halving both horizontal spacings everywhere.
     for &depth in coordinates.depth() {
         for y in (0..coordinates.height()).step_by(stride_y) {
             for x in (0..coordinates.width()).step_by(stride_x) {
@@ -656,14 +1050,12 @@ fn push_seed_if_wet(
     bounds: &GeoBounds,
     terrain: &TerrainData,
 ) {
-    if lon < bounds.lon_min || lon > bounds.lon_max || lat < bounds.lat_min || lat > bounds.lat_max
-    {
+    if lon < bounds.lon_min || lon > bounds.lon_max || lat < bounds.lat_min || lat > bounds.lat_max {
         return;
     }
     let tx = nearest_index(&terrain.longitude, lon as f32).min(terrain.width - 1);
     let ty = nearest_index(&terrain.latitude, lat as f32).min(terrain.height - 1);
     let elevation = terrain.bathymetry[ty * terrain.width + tx];
-    // Keep seeds inside the water column and never below the local seabed.
     if elevation < 0.0 && depth <= -elevation {
         seeds.push([lon as f32, lat as f32, depth]);
     }

@@ -19,7 +19,22 @@
       "variables": {},
       "hycom_max_depth_m": 9000.0
     },
-    "terrain_output": "runs/suruga_bay/preprocessed/terrain_source.snc"
+    "terrain_output": "runs/suruga_bay/preprocessed/terrain_source.snc",
+    "observations": {
+      "chlorophyll": {
+        "enabled": true,
+        "erddap_url": "https://coastwatch.pfeg.noaa.gov/erddap/griddap/erdMH1chla8day",
+        "variable": "chlorophyll",
+        "time": "2019-09-02T00:00:00Z",
+        "window": "2019-08-29..2019-09-05 (8-day composite containing the HYCOM snapshot 2019-09-04T21:00Z)",
+        "doi": "10.5067/AQUA/MODIS/L3M/CHL/2018",
+        "margin_deg": 0.05,
+        "file": "runs/suruga_bay/observations/chl_modis_aqua_8day_2019-09-02.csv",
+        "background_mg_m3": 0.1,
+        "nearest_radius_deg": 0.75,
+        "c_chl_g_g": 50.0
+      }
+    }
   },
   "grid": {
     "depth_interval_m": 250.0,
@@ -37,7 +52,9 @@
     "scalar_diffusivity_m2_s": 1e-05,
     "horizontal_viscosity_m2_s": 10.0,
     "vertical_viscosity_m2_s": 0.0001,
-    "bottom_drag_coefficient": 0.0025
+    "bottom_drag_coefficient": 0.0025,
+    "pressure_max_sweeps": 96,
+    "pressure_tolerance": 1e-04
   },
   "render": {
     "enabled": true,
@@ -47,7 +64,7 @@
     "flow_line_count": 3600,
     "particle_trail_points": 48,
     "particle_speed_multiplier": 10.0,
-    "particle_disappear_speed_mps": 0.1,
+    "particle_disappear_speed_mps": 0.0,
     "seed_stride_x": 1,
     "seed_stride_y": 1
   },

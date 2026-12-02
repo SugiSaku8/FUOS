@@ -47,8 +47,7 @@ impl BuoyancyOperator {
         };
         encoder.dispatch_thread_groups(groups, threads);
         encoder.end_encoding();
-        command_buffer.commit();
-        command_buffer.wait_until_completed();
+        context.submit(&command_buffer);
         output
     }
 }

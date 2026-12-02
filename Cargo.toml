@@ -16,5 +16,40 @@ members = [
     "crates/gui",
     "crates/util",
     "crates/s-metal",
-    "crates/s-cpu"
+    "crates/s-cpu",
+    "crates/s-bio"
 ]
+
+# --- Build profiles ---------------------------------------------------------
+# Release: thin-LTO + single codegen unit for the numeric/render hot paths.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Dev: keep most crates fast to compile, but optimize the numerically hot
+# local crates so `cargo run` (debug) reaches interactive frame rates.
+# The particle advection, velocity interpolation and scalar-transport loops
+# are 10-30x slower at opt-level 0, which previously capped the viewer at
+# ~12 FPS. For best performance still prefer `cargo run --release`.
+[profile.dev.package.s-field]
+opt-level = 2
+[profile.dev.package.s-renderer]
+opt-level = 2
+[profile.dev.package.simulator]
+opt-level = 2
+[profile.dev.package.s-metal]
+opt-level = 2
+[profile.dev.package.s-cpu]
+opt-level = 2
+# NPZ reaction/advection loops run every viewer frame; keep them fast in dev.
+[profile.dev.package.s-bio]
+opt-level = 2
+# egui tessellation runs every frame in the control panel; keep it fast in dev.
+[profile.dev.package.egui]
+opt-level = 2
+[profile.dev.package.epaint]
+opt-level = 2
+[profile.dev.package.emath]
+opt-level = 2
+[profile.dev.package.ecolor]
+opt-level = 2

@@ -1,0 +1,1316 @@
+//! SOS コントロールパネル（時間ファインダー窓を拡張した egui パネル）。
+//!
+//! 観測モード（海流 / 水温 / 湧昇 / 流速 / 起源）、深度バンド、湧昇抽出、
+//! 湧昇中心マーカーと TOP リスト、w(z) 鉛直プロファイル、鉛直断面カーテン
+//! （背景ヒートマップ付き）、流線本数・軌跡長、タイムラインシーク、表示停止などを
+//! 一つの窓からライブ操作できる。すべて表示専用で、ソルバーは変更しない。
+//!
+//! egui のコアだけを使い、 tessellate した三角形を自前の小さな wgpu
+//! パイプラインで描く（egui-wgpu / egui-winit のバージョン依存を避ける）。
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use anyhow::Result;
+use winit::{
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    keyboard::{KeyCode, PhysicalKey},
+    window::Window,
+};
+
+use s_renderer::flow_display::{
+    origin_depth_color, plankton_color, speed_color, temperature_anomaly_color, vertical_color,
+};
+use s_renderer::{BathymetryPalette, LandStyle, SectionAxis, SectionColor};
+
+use crate::view_state::{
+    BandPreset, PanelStats, PlanktonSource, Playback, TimelineInfo, UiActions, ViewMode, ViewState,
+};
+use s_bio::CHL_MG_TO_MMOL_N;
+
+// ---------------------------------------------------------------------------
+// 配色（深海の計器パネル風）
+// ---------------------------------------------------------------------------
+const PANEL: egui::Color32 = egui::Color32::from_rgb(11, 20, 31);
+const CARD: egui::Color32 = egui::Color32::from_rgb(16, 29, 44);
+const TROUGH: egui::Color32 = egui::Color32::from_rgb(13, 24, 36);
+const LINE: egui::Color32 = egui::Color32::from_rgb(32, 52, 72);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(214, 228, 238);
+const DIM: egui::Color32 = egui::Color32::from_rgb(128, 148, 164);
+const CYAN: egui::Color32 = egui::Color32::from_rgb(0, 190, 220);
+const ORANGE: egui::Color32 = egui::Color32::from_rgb(255, 122, 40);
+const BLUE: egui::Color32 = egui::Color32::from_rgb(60, 130, 255);
+const GREEN: egui::Color32 = egui::Color32::from_rgb(40, 200, 120);
+const RED: egui::Color32 = egui::Color32::from_rgb(235, 80, 60);
+
+fn color32(c: [f32; 3]) -> egui::Color32 {
+    egui::Color32::from_rgb(
+        (c[0].clamp(0.0, 1.0) * 255.0) as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0) as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GuiVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [u8; 4],
+}
+
+struct PanelTexture {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+struct DrawCmd {
+    clip: egui::Rect,
+    texture: egui::TextureId,
+    index_start: u32,
+    index_end: u32,
+}
+
+pub struct ControlPanel {
+    ctx: egui::Context,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    screen_buffer: wgpu::Buffer,
+    vertex_buffer: wgpu::Buffer,
+    vertex_capacity: usize,
+    index_buffer: wgpu::Buffer,
+    index_capacity: usize,
+    textures: HashMap<egui::TextureId, PanelTexture>,
+    bind_group_layout: wgpu::BindGroupLayout,
+    modifiers: egui::Modifiers,
+    focused: bool,
+    pointer_pos: egui::Pos2,
+    events: Vec<egui::Event>,
+    start: Instant,
+    pixels_per_point: f32,
+    srgb_output: bool,
+}
+
+impl ControlPanel {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, pixels_per_point: f32) -> Result<Self> {
+        let ctx = egui::Context::default();
+        // Retina 等でフォントアトラスをネイティブ解像度でラスタライズする。
+        // これを忘れると 1x で焼いたグリフを 2x に引き伸ばすことになり、
+        // 文字が荒く（ぼやけて）見える。
+        ctx.set_pixels_per_point(pixels_per_point.clamp(0.5, 4.0));
+        install_japanese_font(&ctx);
+        apply_theme(&ctx);
+
+        let srgb_output = format.is_srgb();
+        let shader_source = shader_source(srgb_output);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sos_panel_shader"),
+            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sos_panel_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let screen_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sos_panel_screen"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sos_panel_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sos_panel_pipeline_layout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sos_panel_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GuiVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
+                        wgpu::VertexAttribute { offset: 8, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
+                        wgpu::VertexAttribute { offset: 16, shader_location: 2, format: wgpu::VertexFormat::Unorm8x4 },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    // egui の色は premultiplied alpha。
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let vertex_capacity = 16_384;
+        let index_capacity = 32_768;
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sos_panel_vertices"),
+            size: (vertex_capacity * std::mem::size_of::<GuiVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sos_panel_indices"),
+            size: (index_capacity * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Ok(Self {
+            ctx,
+            pipeline,
+            sampler,
+            screen_buffer,
+            vertex_buffer,
+            vertex_capacity,
+            index_buffer,
+            index_capacity,
+            textures: HashMap::new(),
+            bind_group_layout,
+            modifiers: egui::Modifiers::default(),
+            focused: true,
+            pointer_pos: egui::Pos2::ZERO,
+            events: Vec::new(),
+            start: Instant::now(),
+            pixels_per_point: pixels_per_point.clamp(0.5, 4.0),
+            srgb_output,
+        })
+    }
+
+    /// winit イベントを egui 入力へ変換する。パネルが消費したら true。
+    pub fn handle_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        self.pixels_per_point = (window.scale_factor() as f32).clamp(0.5, 4.0);
+        let ppp = self.pixels_per_point;
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = egui::pos2(position.x as f32 / ppp, position.y as f32 / ppp);
+                self.pointer_pos = pos;
+                self.events.push(egui::Event::PointerMoved(pos));
+                true
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.events.push(egui::Event::PointerGone);
+                true
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => egui::PointerButton::Primary,
+                    MouseButton::Right => egui::PointerButton::Secondary,
+                    MouseButton::Middle => egui::PointerButton::Middle,
+                    _ => return false,
+                };
+                self.events.push(egui::Event::PointerButton {
+                    pos: self.pointer_pos,
+                    button,
+                    pressed: *state == ElementState::Pressed,
+                    modifiers: self.modifiers,
+                });
+                true
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (unit, delta) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (egui::MouseWheelUnit::Line, egui::vec2(*x, *y)),
+                    MouseScrollDelta::PixelDelta(p) => (
+                        egui::MouseWheelUnit::Point,
+                        egui::vec2(p.x as f32 / ppp, p.y as f32 / ppp),
+                    ),
+                };
+                self.events.push(egui::Event::MouseWheel { unit, delta, modifiers: self.modifiers });
+                true
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                let s = mods.state();
+                let mac_cmd = s.super_key();
+                self.modifiers = egui::Modifiers {
+                    alt: s.alt_key(),
+                    ctrl: s.control_key(),
+                    shift: s.shift_key(),
+                    mac_cmd,
+                    command: s.control_key() || mac_cmd,
+                };
+                true
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let pressed = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if let Some(key) = map_key(code) {
+                        self.events.push(egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            modifiers: self.modifiers,
+                            repeat: event.repeat,
+                        });
+                    }
+                }
+                if pressed && !event.repeat && !self.modifiers.command {
+                    if let Some(text) = &event.text {
+                        let text = text.to_string();
+                        if !text.is_empty() && !text.chars().any(|c| c.is_control()) {
+                            self.events.push(egui::Event::Text(text));
+                        }
+                    }
+                }
+                true
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = *focused;
+                self.events.push(egui::Event::WindowFocused(*focused));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// パネルを1フレーム描画し、シークなどのアクションを返す。
+    pub fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        size: winit::dpi::PhysicalSize<u32>,
+        view_state: &mut ViewState,
+        stats: &PanelStats,
+        timeline: &TimelineInfo,
+    ) -> UiActions {
+        let ppp = self.pixels_per_point;
+        // スケールファクタ変化（ディスプレイ移動など）に追従して
+        // フォントアトラスを常にネイティブ解像度で焼き直す。
+        self.ctx.set_pixels_per_point(ppp);
+        let screen_w = size.width as f32 / ppp;
+        let screen_h = size.height as f32 / ppp;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(screen_w, screen_h),
+            )),
+            time: Some(self.start.elapsed().as_secs_f64()),
+            predicted_dt: 1.0 / 60.0,
+            modifiers: self.modifiers,
+            events: std::mem::take(&mut self.events),
+            focused: self.focused,
+            ..Default::default()
+        };
+
+        let mut actions = UiActions::default();
+        let output = self.ctx.run(raw, |ctx| {
+            build_ui(ctx, view_state, stats, timeline, &mut actions);
+        });
+
+        for (id, delta) in &output.textures_delta.set {
+            self.apply_texture(device, queue, *id, delta);
+        }
+
+        let primitives = self.ctx.tessellate(output.shapes, ppp);
+        let mut vertices: Vec<GuiVertex> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut commands: Vec<DrawCmd> = Vec::new();
+        for prim in &primitives {
+            if let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
+                let base = vertices.len() as u32;
+                for v in &mesh.vertices {
+                    vertices.push(GuiVertex {
+                        pos: [v.pos.x, v.pos.y],
+                        uv: [v.uv.x, v.uv.y],
+                        color: v.color.to_array(),
+                    });
+                }
+                let start = indices.len() as u32;
+                indices.extend(mesh.indices.iter().map(|i| i + base));
+                let end = indices.len() as u32;
+                commands.push(DrawCmd { clip: prim.clip_rect, texture: mesh.texture_id, index_start: start, index_end: end });
+            }
+        }
+
+        if vertices.len() > self.vertex_capacity {
+            self.vertex_capacity = vertices.len().next_power_of_two();
+            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sos_panel_vertices_grown"),
+                size: (self.vertex_capacity * std::mem::size_of::<GuiVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if indices.len() > self.index_capacity {
+            self.index_capacity = indices.len().next_power_of_two();
+            self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sos_panel_indices_grown"),
+                size: (self.index_capacity * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !vertices.is_empty() {
+            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        }
+        if !indices.is_empty() {
+            queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
+        }
+        queue.write_buffer(&self.screen_buffer, 0, bytemuck::cast_slice(&[screen_w, screen_h, 0.0_f32, 0.0_f32]));
+
+        let clear = if self.srgb_output {
+            wgpu::Color { r: 0.003, g: 0.006, b: 0.011, a: 1.0 }
+        } else {
+            wgpu::Color { r: 8.0 / 255.0, g: 14.0 / 255.0, b: 22.0 / 255.0, a: 1.0 }
+        };
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sos_panel_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+
+            for cmd in &commands {
+                let Some(texture) = self.textures.get(&cmd.texture) else { continue; };
+                let x0 = (cmd.clip.min.x * ppp).round().max(0.0) as u32;
+                let y0 = (cmd.clip.min.y * ppp).round().max(0.0) as u32;
+                let x1 = ((cmd.clip.max.x * ppp).round() as u32).min(size.width).max(x0);
+                let y1 = ((cmd.clip.max.y * ppp).round() as u32).min(size.height).max(y0);
+                let w = x1 - x0;
+                let h = y1 - y0;
+                if w == 0 || h == 0 { continue; }
+                pass.set_scissor_rect(x0, y0, w, h);
+                pass.set_bind_group(0, &texture.bind_group, &[]);
+                pass.draw_indexed(cmd.index_start..cmd.index_end, 0, 0..1);
+            }
+        }
+
+        for id in &output.textures_delta.free {
+            self.textures.remove(id);
+        }
+
+        actions
+    }
+
+    fn apply_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: egui::TextureId, delta: &egui::epaint::ImageDelta) {
+        let image = match &delta.image {
+            egui::epaint::ImageData::Color(image) => image,
+        };
+        let [w, h] = image.size;
+        if w == 0 || h == 0 { return; }
+        let bytes: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some((w * 4) as u32),
+            rows_per_image: Some(h as u32),
+        };
+        let extent = wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 };
+
+        match delta.pos {
+            None => {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("sos_panel_texture"),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    &bytes, layout, extent,
+                );
+                let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sos_panel_texture_bg"),
+                    layout: &self.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.screen_buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&texture_view) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    ],
+                });
+                self.textures.insert(id, PanelTexture { texture, bind_group });
+            }
+            Some([x, y]) => {
+                if let Some(t) = self.textures.get(&id) {
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &t.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: x as u32, y: y as u32, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &bytes, layout, extent,
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// フォント・テーマ
+// ---------------------------------------------------------------------------
+
+fn install_japanese_font(ctx: &egui::Context) {
+    const CANDIDATES: &[&str] = &[
+        "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
+        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+        "/System/Library/Fonts/ヒラギノ丸ゴ ProN W4.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+    ];
+    let mut fonts = egui::FontDefinitions::default();
+    for path in CANDIDATES {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = 0; // .ttc コレクションの先頭フェイス
+            fonts.font_data.insert("jp".to_owned(), std::sync::Arc::new(data));
+            fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "jp".to_owned());
+            fonts.families.get_mut(&egui::FontFamily::Monospace).unwrap().push("jp".to_owned());
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+    eprintln!("警告: 日本語フォントが見つかりません。パネルの日本語が文字化けする可能性があります。");
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    ctx.style_mut(|style| {
+        style.visuals = egui::Visuals::dark();
+        style.visuals.panel_fill = PANEL;
+        style.visuals.extreme_bg_color = TROUGH;
+        style.visuals.faint_bg_color = CARD;
+        style.visuals.widgets.noninteractive.bg_fill = CARD;
+        style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, LINE);
+        style.visuals.widgets.inactive.bg_fill = CARD;
+        style.visuals.widgets.inactive.weak_bg_fill = CARD;
+        style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(22, 42, 62);
+        style.visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(22, 42, 62);
+        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, CYAN);
+        style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0, 110, 140);
+        style.visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(0, 110, 140);
+        style.visuals.selection.bg_fill = egui::Color32::from_rgb(0, 120, 150);
+        style.visuals.selection.stroke = egui::Stroke::new(1.0, CYAN);
+        style.visuals.hyperlink_color = CYAN;
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.slider_width = 170.0;
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        // 既定より少し大きめの文字で可読性を上げる（Retina では
+        // ネイティブ解像度のグリフが使われるので輪郭が滑らか）。
+        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
+        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(17.0));
+        style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+    });
+}
+
+fn shader_source(srgb_output: bool) -> String {
+    let output = if srgb_output {
+        "let lin = vec3<f32>(srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b)); return vec4<f32>(lin, c.a);"
+    } else {
+        "return c;"
+    };
+    format!(
+        r#"
+struct Screen {{ size: vec2<f32>, _pad: vec2<f32> }};
+@group(0) @binding(0) var<uniform> screen: Screen;
+@group(0) @binding(1) var t: texture_2d<f32>;
+@group(0) @binding(2) var s: sampler;
+struct VsIn {{ @location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32> }};
+struct VsOut {{ @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> }};
+@vertex fn vs_main(in: VsIn) -> VsOut {{
+    var o: VsOut;
+    o.pos = vec4<f32>(2.0 * in.pos.x / screen.size.x - 1.0, 1.0 - 2.0 * in.pos.y / screen.size.y, 0.0, 1.0);
+    o.uv = in.uv;
+    o.color = in.color;
+    return o;
+}}
+fn srgb_to_linear(x: f32) -> f32 {{
+    if (x <= 0.04045) {{ return x / 12.92; }}
+    return pow((x + 0.055) / 1.055, 2.4);
+}}
+@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
+    let c = in.color * textureSample(t, s, in.uv);
+    {output}
+}}
+"#
+    )
+}
+
+fn map_key(code: KeyCode) -> Option<egui::Key> {
+    use egui::Key;
+    Some(match code {
+        KeyCode::ArrowDown => Key::ArrowDown,
+        KeyCode::ArrowLeft => Key::ArrowLeft,
+        KeyCode::ArrowRight => Key::ArrowRight,
+        KeyCode::ArrowUp => Key::ArrowUp,
+        KeyCode::Escape => Key::Escape,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Space => Key::Space,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::KeyA => Key::A, KeyCode::KeyB => Key::B, KeyCode::KeyC => Key::C,
+        KeyCode::KeyD => Key::D, KeyCode::KeyE => Key::E, KeyCode::KeyF => Key::F,
+        KeyCode::KeyG => Key::G, KeyCode::KeyH => Key::H, KeyCode::KeyI => Key::I,
+        KeyCode::KeyJ => Key::J, KeyCode::KeyK => Key::K, KeyCode::KeyL => Key::L,
+        KeyCode::KeyM => Key::M, KeyCode::KeyN => Key::N, KeyCode::KeyO => Key::O,
+        KeyCode::KeyP => Key::P, KeyCode::KeyQ => Key::Q, KeyCode::KeyR => Key::R,
+        KeyCode::KeyS => Key::S, KeyCode::KeyT => Key::T, KeyCode::KeyU => Key::U,
+        KeyCode::KeyV => Key::V, KeyCode::KeyW => Key::W, KeyCode::KeyX => Key::X,
+        KeyCode::KeyY => Key::Y, KeyCode::KeyZ => Key::Z,
+        KeyCode::Digit0 => Key::Num0, KeyCode::Digit1 => Key::Num1, KeyCode::Digit2 => Key::Num2,
+        KeyCode::Digit3 => Key::Num3, KeyCode::Digit4 => Key::Num4, KeyCode::Digit5 => Key::Num5,
+        KeyCode::Digit6 => Key::Num6, KeyCode::Digit7 => Key::Num7, KeyCode::Digit8 => Key::Num8,
+        KeyCode::Digit9 => Key::Num9,
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// UI 本体
+// ---------------------------------------------------------------------------
+
+fn build_ui(
+    ctx: &egui::Context,
+    view: &mut ViewState,
+    stats: &PanelStats,
+    timeline: &TimelineInfo,
+    actions: &mut UiActions,
+) {
+    egui::TopBottomPanel::top("status").show(ctx, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let accent = color32(view.mode.accent());
+            ui.label(egui::RichText::new(format!("● {}", view.mode.label())).color(accent).strong().size(15.0));
+            ui.separator();
+            ui.label(egui::RichText::new(format!("t = {:>6.2} s", timeline.displayed_time)).monospace().size(18.0).strong().color(CYAN));
+            ui.label(egui::RichText::new(format!("/ {:.0} s", timeline.max_time)).monospace().size(12.0).color(DIM));
+            ui.separator();
+            ui.label(egui::RichText::new(format!("step {} / {}", stats.displayed_step, stats.computed_step)).monospace().size(12.0).color(DIM));
+            ui.separator();
+            let fps_color = if stats.fps >= 55.0 { GREEN } else if stats.fps >= 30.0 { ORANGE } else { RED };
+            ui.label(egui::RichText::new(format!("{:.0} FPS", stats.fps)).monospace().color(fps_color));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (label, color) = if view.playback == Playback::Paused {
+                    ("表示停止中", ORANGE)
+                } else if stats.finished {
+                    ("完了", GREEN)
+                } else {
+                    ("計算中", CYAN)
+                };
+                ui.label(egui::RichText::new(label).color(color).strong());
+                ui.label(egui::RichText::new("表示のみ").small().color(DIM));
+            });
+        });
+        ui.add_space(2.0);
+    });
+
+    egui::TopBottomPanel::bottom("timeline").show(ctx, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let pause_label = if view.playback == Playback::Paused { "表示を再開" } else { "表示を停止" };
+            if ui.button(pause_label).on_hover_text("表示だけを凍結します。計算は裏で続きます。").clicked() {
+                view.toggle_playback();
+            }
+            if ui.button("最新へ").on_hover_text("計算済みの最新時点まで表示を進めます。").clicked() {
+                actions.seek_latest = true;
+            }
+            ui.label(egui::RichText::new(format!("履歴 {} 点 ・ 表示遅延 {:.0} 秒", timeline.history_len, timeline.delay_seconds)).small().color(DIM));
+        });
+        timeline_widget(ui, timeline, actions);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("{:.2} s", timeline.start_time)).small().monospace().color(DIM));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(format!("{:.2} s", timeline.end_time)).small().monospace().color(DIM));
+            });
+        });
+        ui.add_space(4.0);
+    });
+
+    egui::CentralPanel::default().show(ctx, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            mode_section(ui, view);
+            ui.add_space(6.0);
+            bathymetry_section(ui, view, actions);
+            ui.add_space(6.0);
+            region_section(ui, view, stats);
+            ui.add_space(6.0);
+            band_section(ui, view, stats);
+            ui.add_space(6.0);
+            upwelling_section(ui, view, stats);
+            ui.add_space(6.0);
+            plankton_section(ui, view, stats, actions);
+            ui.add_space(6.0);
+            profile_section(ui, view, stats);
+            ui.add_space(6.0);
+            section_section(ui, view);
+            ui.add_space(6.0);
+            streamline_section(ui, view);
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(egui::RichText::new("すべての設定は表示のみ。ソルバー・入力データは変更しません。").small().color(DIM));
+            ui.label(egui::RichText::new("ショートカット: 1-6 観測モード ・ 0 湧昇解除 ・ R 全域表示 ・ P 表示停止/再開 ・ WASD+右ドラッグ カメラ").small().color(DIM));
+        });
+    });
+}
+
+fn header(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    egui::CollapsingHeader::new(egui::RichText::new(title).strong().size(14.0).color(TEXT))
+        .default_open(true)
+        .show(ui, body);
+}
+
+fn mode_section(ui: &mut egui::Ui, view: &mut ViewState) {
+    header(ui, "観測モード", |ui| {
+        let modes = [
+            ViewMode::Neutral,
+            ViewMode::Temperature,
+            ViewMode::Upwelling,
+            ViewMode::Speed,
+            ViewMode::Origin,
+            ViewMode::Plankton,
+        ];
+        for row in modes.chunks(2) {
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 8.0) * 0.5;
+                for &mode in row {
+                    let selected = view.mode == mode;
+                    let accent = color32(mode.accent());
+                    let fill = if selected { accent.gamma_multiply(0.28) } else { CARD };
+                    let text_color = if selected { egui::Color32::WHITE } else { TEXT };
+                    let button = egui::Button::new(egui::RichText::new(mode.label()).size(15.0).color(text_color))
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0, if selected { accent } else { LINE }));
+                    if ui.add_sized([width, 30.0], button).on_hover_text(mode.description()).clicked() {
+                        view.set_mode(mode);
+                    }
+                }
+            });
+        }
+        ui.label(egui::RichText::new(view.mode.description()).small().color(DIM));
+        legend(ui, view);
+    });
+}
+
+fn legend(ui: &mut egui::Ui, view: &mut ViewState) {
+    match view.mode {
+        ViewMode::Neutral => {
+            ui.horizontal(|ui| {
+                swatch(ui, CYAN);
+                ui.label(egui::RichText::new("流向トレーサー（一色）").small().color(DIM));
+            });
+        }
+        ViewMode::Temperature => {
+            ui.horizontal_wrapped(|ui| {
+                for (label, c) in [
+                    ("上昇", temperature_anomaly_color(0.0, 0.02)),
+                    ("下降", temperature_anomaly_color(0.0, -0.02)),
+                    ("暖水", temperature_anomaly_color(0.8, 0.0)),
+                    ("冷水", temperature_anomaly_color(-0.8, 0.0)),
+                ] {
+                    swatch(ui, color32(c));
+                    ui.label(egui::RichText::new(label).small().color(DIM));
+                }
+            });
+        }
+        ViewMode::Upwelling => {
+            let reference = view.vertical_reference_mm_s * 1.0e-3;
+            gradient_strip(ui, 14.0, |t| vertical_color((t * 2.0 - 1.0) * reference, reference));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("-{:.1}", view.vertical_reference_mm_s)).small().monospace().color(BLUE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("+{:.1} mm/s", view.vertical_reference_mm_s)).small().monospace().color(ORANGE));
+                });
+            });
+            ui.add(egui::Slider::new(&mut view.vertical_reference_mm_s, 0.2..=10.0).text("色スケール").suffix(" mm/s").max_decimals(1));
+        }
+        ViewMode::Speed => {
+            let reference = view.speed_reference_mps;
+            gradient_strip(ui, 14.0, |t| speed_color(t * reference, reference));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("0").small().monospace().color(DIM));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("{:.1} m/s", reference)).small().monospace().color(DIM));
+                });
+            });
+            ui.add(egui::Slider::new(&mut view.speed_reference_mps, 0.2..=2.0).text("基準流速").suffix(" m/s").max_decimals(1));
+        }
+        ViewMode::Origin => {
+            let max_depth = view.max_depth_m;
+            gradient_strip(ui, 14.0, |t| origin_depth_color(t * max_depth, max_depth));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("0 m（浅い起源）").small().monospace().color(DIM));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("{:.0} m（深い起源）", max_depth)).small().monospace().color(color32([0.62, 0.35, 0.95])));
+                });
+            });
+            ui.label(egui::RichText::new("色は粒子の開始点の深さで固定。紫の軌跡が浅い層まで上がって見えれば湧昇です。").small().color(DIM));
+        }
+        ViewMode::Plankton => {
+            let reference = view.plankton_reference_mmol.max(0.01);
+            gradient_strip(ui, 14.0, |t| plankton_color(t * reference, reference));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("0").small().monospace().color(DIM));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("{:.1} mmol/m³", reference)).small().monospace().color(GREEN));
+                });
+            });
+            ui.label(egui::RichText::new("ブルームが黄緑で光ります。衛星クロロフィル観測があれば初期場は観測アンカー（以深は仮定プロファイル）。データソースはプランクトンセクションで切替できます。").small().color(DIM));
+        }
+    }
+}
+
+fn swatch(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 12.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(3), color);
+}
+
+fn gradient_strip(ui: &mut egui::Ui, height: f32, sample: impl Fn(f32) -> [f32; 3]) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+    let n = 48;
+    for i in 0..n {
+        let t0 = i as f32 / n as f32;
+        let x0 = rect.left() + rect.width() * t0;
+        let x1 = rect.left() + rect.width() * (i + 1) as f32 / n as f32;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1 + 0.5, rect.bottom())),
+            egui::CornerRadius::ZERO,
+            color32(sample(t0)),
+        );
+    }
+}
+
+/// 海底地形のみビュー（スライド作成用・表示専用）。
+///
+/// 深度別カラー＋陰影起伏で海底を描き、流線などの動的オーバーレイを隠す。
+/// PNG 保存ボタンは通常モードでも使える（現在のメインビューを保存）。
+fn bathymetry_section(ui: &mut egui::Ui, view: &mut ViewState, actions: &mut UiActions) {
+    header(ui, "海底地形ビュー（スライド用）", |ui| {
+        let mut enabled = view.bathymetry.enabled;
+        if ui.checkbox(&mut enabled, "地形のみ表示（流線・粒子・海面などを隠す）").changed() {
+            view.set_bathymetry_enabled(enabled);
+        }
+        ui.add_enabled_ui(view.bathymetry.enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("深度カラー").small().color(DIM));
+                egui::ComboBox::from_id_salt("bathy_palette")
+                    .selected_text(view.bathymetry.palette.label())
+                    .show_ui(ui, |ui| {
+                        for palette in BathymetryPalette::ALL {
+                            ui.selectable_value(&mut view.bathymetry.palette, palette, palette.label());
+                        }
+                    });
+            });
+            let palette = view.bathymetry.palette;
+            gradient_strip(ui, 14.0, |t| palette.color(t));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("0 m（浅）").small().monospace().color(DIM));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("{:.0} m（深）", view.bathymetry.depth_max_m)).small().monospace().color(CYAN));
+                });
+            });
+            if ui.checkbox(&mut view.bathymetry.auto_depth, "深い端をデータ最大水深に自動設定").changed() {
+                view.sync_bathymetry_depth();
+            }
+            ui.add_enabled_ui(!view.bathymetry.auto_depth, |ui| {
+                let mut deep = view.bathymetry.depth_max_m;
+                if ui.add(egui::Slider::new(&mut deep, 100.0..=6000.0).text("深い端").suffix(" m").max_decimals(0)).changed() {
+                    view.bathymetry.depth_max_m = deep;
+                }
+            });
+            ui.add(egui::Slider::new(&mut view.bathymetry.hillshade, 0.0..=1.0).text("陰影起伏").max_decimals(2));
+            ui.add(egui::Slider::new(&mut view.bathymetry.sun_azimuth_deg, 0.0..=360.0).text("光の方位").suffix("°").max_decimals(0));
+            ui.add(egui::Slider::new(&mut view.bathymetry.sun_elevation_deg, 10.0..=80.0).text("光の仰角").suffix("°").max_decimals(0));
+            ui.checkbox(&mut view.bathymetry.contour_bands, "等深線バンド（深度ごとの暗線）");
+            ui.add_enabled_ui(view.bathymetry.contour_bands, |ui| {
+                ui.add(egui::Slider::new(&mut view.bathymetry.contour_interval_m, 50.0..=1000.0).text("バンド間隔").suffix(" m").max_decimals(0));
+            });
+            ui.checkbox(&mut view.bathymetry.show_contour_lines, "等深線（ライン）を重ねる");
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("陸地").small().color(DIM));
+                egui::ComboBox::from_id_salt("bathy_land")
+                    .selected_text(view.bathymetry.land.label())
+                    .show_ui(ui, |ui| {
+                        for land in LandStyle::ALL {
+                            ui.selectable_value(&mut view.bathymetry.land, land, land.label());
+                        }
+                    });
+            });
+            ui.checkbox(&mut view.bathymetry.light_background, "明色背景（スライド・印刷向き）");
+        });
+        ui.separator();
+        let capture = egui::Button::new(
+            egui::RichText::new("PNG 保存（スライド用・キー F）").strong().size(14.0).color(egui::Color32::WHITE),
+        )
+        .fill(CYAN.gamma_multiply(0.30))
+        .stroke(egui::Stroke::new(1.0, CYAN));
+        if ui.add(capture).on_hover_text(
+            "現在のメインビューを runs/<case>/captures/ に PNG 保存します。地形のみモードと組み合わせるとクリーンな海底地形図になります。",
+        ).clicked() {
+            actions.capture_png = true;
+        }
+        ui.label(egui::RichText::new("地形のみモードは表示専用です。海底の標高データ（GEBCO）は変更せず、深度で色分けして陰影起伏を付けています。キー B で切替。").small().color(DIM));
+    });
+}
+
+/// 表示領域（どこからどこまでだけ表示するか）。
+/// 流線・断面・湧昇中心をこの経度帯・緯度帯に切り出す。表示専用。
+fn region_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
+    header(ui, "表示領域（この範囲だけ表示）", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("全域").on_hover_text("計算領域全体を表示します（キー R）。").clicked() {
+                view.reset_region();
+            }
+            if ui.button("中央半分").on_hover_text("計算領域の中央半分だけを表示します。").clicked() {
+                view.apply_region_center_half();
+            }
+            let badge = if view.region_active() { ("切り出し中", ORANGE) } else { ("全域", DIM) };
+            ui.label(egui::RichText::new(badge.0).small().strong().color(badge.1));
+        });
+        let mut lon0 = view.display_lon.0;
+        let mut lon1 = view.display_lon.1;
+        let mut lat0 = view.display_lat.0;
+        let mut lat1 = view.display_lat.1;
+        ui.add(egui::Slider::new(&mut lon0, view.lon_range.0..=view.lon_range.1).text("西端").suffix(" °E").max_decimals(2));
+        ui.add(egui::Slider::new(&mut lon1, view.lon_range.0..=view.lon_range.1).text("東端").suffix(" °E").max_decimals(2));
+        ui.add(egui::Slider::new(&mut lat0, view.lat_range.0..=view.lat_range.1).text("南端").suffix(" °N").max_decimals(2));
+        ui.add(egui::Slider::new(&mut lat1, view.lat_range.0..=view.lat_range.1).text("北端").suffix(" °N").max_decimals(2));
+        view.set_region(lon0, lon1, lat0, lat1);
+        ui.label(egui::RichText::new(format!(
+            "表示: {:.2}–{:.2}°E / {:.2}–{:.2}°N ・ シード {} 本",
+            view.display_lon.0, view.display_lon.1, view.display_lat.0, view.display_lat.1, stats.band_seed_count
+        )).small().color(CYAN));
+        ui.label(egui::RichText::new("流線・断面・湧昇中心をこの範囲に切り出します。シードは領域内で選び直すので密度は保たれます。計算は変わりません。").small().color(DIM));
+    });
+}
+
+fn band_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
+    header(ui, "深度バンド（この深さ帯の流線だけ表示）", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for preset in [BandPreset::All, BandPreset::Surface, BandPreset::Middle, BandPreset::Deep] {
+                if ui.button(preset.label()).clicked() {
+                    view.apply_band_preset(preset);
+                }
+            }
+        });
+        let mut shallow = view.depth_band.0;
+        let mut deep = view.depth_band.1;
+        ui.add(egui::Slider::new(&mut shallow, 0.0..=view.max_depth_m).text("浅い側").suffix(" m").max_decimals(0));
+        ui.add(egui::Slider::new(&mut deep, 0.0..=view.max_depth_m).text("深い側").suffix(" m").max_decimals(0));
+        view.set_band(shallow, deep);
+        ui.label(egui::RichText::new(format!("表示: {:.0} – {:.0} m ・ シード {} 本", view.depth_band.0, view.depth_band.1, stats.band_seed_count)).small().color(CYAN));
+        ui.label(egui::RichText::new("深度で流線を絞り込みます（計算は変わりません）。モデル層は 250 m 間隔です。").small().color(DIM));
+    });
+}
+
+fn upwelling_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
+    header(ui, "湧昇の強調・抽出（表示のみ）", |ui| {
+        let preset = egui::Button::new(
+            egui::RichText::new("▶ 湧昇観察を開始（ワンクリック設定）").strong().size(14.0).color(egui::Color32::WHITE),
+        )
+        .fill(ORANGE.gamma_multiply(0.30))
+        .stroke(egui::Stroke::new(1.0, ORANGE));
+        if ui.add(preset).on_hover_text(
+            "湧昇モード・鉛直強調50×・データ依存の抽出しきい値・中心マーカー・最強中心への断面を一度に設定します。",
+        ).clicked() {
+            view.apply_upwelling_preset(stats.max_up_mm_s, stats.hotspots.first());
+        }
+        if ui.button("■ 湧昇を解除（通常表示へ戻す）").on_hover_text(
+            "モード・鉛直強調・抽出・中心マーカー・断面を通常へ戻します（キー 0）。深度バンド・表示領域は保持します。",
+        ).clicked() {
+            view.release_upwelling();
+        }
+        ui.add(egui::Slider::new(&mut view.vertical_boost, 1.0..=200.0).logarithmic(true).text("鉛直移動の強調").suffix("×").max_decimals(0));
+        ui.add(egui::Slider::new(&mut view.gate_mm_s, 0.0..=10.0).text("抽出しきい値 |w|").suffix(" mm/s").max_decimals(1));
+        ui.checkbox(&mut view.upward_only, "上昇流のみ表示（しきい値適用時）");
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("上昇最大 +{:.2} mm/s", stats.max_up_mm_s)).small().monospace().color(ORANGE));
+            ui.label(egui::RichText::new(format!("下降最大 {:.2} mm/s", stats.max_down_mm_s)).small().monospace().color(BLUE));
+        });
+        ui.separator();
+        ui.checkbox(&mut view.show_hotspots, "湧昇中心マーカーを3D表示（深海から上がる矢印柱）");
+        ui.add_enabled_ui(view.show_hotspots, |ui| {
+            ui.add(egui::Slider::new(&mut view.hotspot_count, 1..=24).text("中心の数"));
+        });
+        if stats.hotspots.is_empty() {
+            ui.label(egui::RichText::new("現在の深度バンドに上昇流の中心はありません。").small().color(DIM));
+        } else {
+            ui.label(egui::RichText::new("湧昇中心 TOP（強い順・現在の深度バンド内）").small().strong().color(TEXT));
+            for (rank, hotspot) in stats.hotspots.iter().take(8).enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("#{}", rank + 1)).monospace().color(ORANGE));
+                    ui.label(egui::RichText::new(format!("{:.2}°E {:.2}°N", hotspot.longitude, hotspot.latitude)).small().monospace().color(TEXT));
+                    ui.label(egui::RichText::new(format!("{:>4.0} m", hotspot.depth_m)).small().monospace().color(DIM));
+                    ui.label(egui::RichText::new(format!("+{:.2} mm/s", hotspot.w_mps * 1000.0)).small().monospace().color(ORANGE));
+                    if ui.small_button("断面").on_hover_text("この中心に断面を合わせます").clicked() {
+                        view.focus_section_on(hotspot.longitude, hotspot.latitude);
+                    }
+                });
+            }
+        }
+        ui.label(egui::RichText::new("w は入力快照の鉛直流速。強調・抽出・中心検出は表示のみで、計算とデータは変更しません。しきい値 0 で抽出オフ。").small().color(DIM));
+    });
+}
+
+/// 表層プランクトン（衛星観測アンカー / NPZ モデル・表示専用）。
+///
+/// データソースは「衛星観測（固定）」「観測初期化 NPZ」「純 NPZ」の3種。
+/// 衛星クロロフィル a（MODIS-Aqua, NOAA CoastWatch ERDDAP）があれば
+/// 表層初期場を実観測でアンカーする。アンカー後の時間発展はモデルで
+/// あること、衛星は表層のみで以深は仮定プロファイルであることを明記する。
+fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats, actions: &mut UiActions) {
+    header(ui, "表層プランクトン（衛星観測アンカー / NPZ）", |ui| {
+        let preset = egui::Button::new(
+            egui::RichText::new("▶ プランクトン観察を開始（ワンクリック設定）").strong().size(14.0).color(egui::Color32::WHITE),
+        )
+        .fill(GREEN.gamma_multiply(0.30))
+        .stroke(egui::Stroke::new(1.0, GREEN));
+        if ui.add(preset).on_hover_text(
+            "プランクトンモード・表層Pヒートマップ・観測初期化NPZ・時間加速を一度に設定し、表層バンド（0–200m）へ切り替えます。",
+        ).clicked() {
+            view.apply_plankton_preset();
+        }
+
+        // データソース（観測固定 / 観測初期化 NPZ / 純 NPZ）。
+        let has_obs = stats.chl.is_some();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("データソース").small().color(DIM));
+            egui::ComboBox::from_id_salt("plankton_source")
+                .selected_text(view.plankton_source.label())
+                .show_ui(ui, |ui| {
+                    ui.add_enabled_ui(has_obs, |ui| {
+                        ui.selectable_value(&mut view.plankton_source, PlanktonSource::Observation, PlanktonSource::Observation.label())
+                            .on_hover_text(PlanktonSource::Observation.description());
+                        ui.selectable_value(&mut view.plankton_source, PlanktonSource::NpzAnchored, PlanktonSource::NpzAnchored.label())
+                            .on_hover_text(PlanktonSource::NpzAnchored.description());
+                    });
+                    ui.selectable_value(&mut view.plankton_source, PlanktonSource::Npz, PlanktonSource::Npz.label())
+                        .on_hover_text(PlanktonSource::Npz.description());
+                });
+            if view.plankton_source == PlanktonSource::Observation {
+                ui.label(egui::RichText::new("スナップショット固定").small().strong().color(CYAN));
+            }
+        });
+        ui.label(egui::RichText::new(view.plankton_source.description()).small().color(DIM));
+
+        // 観測メタ情報（読み込めた場合）。時刻・期間・アンカー率を常時表示。
+        if let Some(info) = &stats.chl {
+            ui.label(egui::RichText::new(&info.source).small().color(TEXT)).on_hover_text(&info.file);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(format!("時刻 {}", info.time)).small().monospace().color(TEXT));
+                ui.label(egui::RichText::new(format!("期間 {}", info.window)).small().monospace().color(CYAN));
+                ui.label(egui::RichText::new(format!("アンカー {:.0}%", info.anchored_fraction * 100.0)).small().monospace().color(GREEN));
+            });
+            ui.label(egui::RichText::new(format!(
+                "観測クロロフィル: 平均 {:.2} / 最大 {:.2} mg/m³（雲欠測は近傍で補完）",
+                info.mean_chl_mg_m3, info.max_chl_mg_m3
+            )).small().monospace().color(DIM));
+        } else {
+            ui.label(egui::RichText::new("観測ファイルなし（runs/<case>/observations/chl_*.csv）。純モデル値を表示します。").small().color(ORANGE));
+        }
+        ui.separator();
+
+        // NPZ の時間発展（観測固定ソースでは無効）。
+        let evolve = view.plankton_source != PlanktonSource::Observation;
+        ui.add_enabled_ui(evolve, |ui| {
+            ui.checkbox(&mut view.bio_enabled, "NPZ モデルを動かす");
+            ui.add_enabled_ui(view.bio_enabled, |ui| {
+                ui.add(egui::Slider::new(&mut view.bio_time_scale, 0.0..=200_000.0).text("時間加速").suffix("×").max_decimals(0));
+                ui.add(egui::Slider::new(&mut view.bio_growth_per_day, 0.2..=4.0).text("成長 Vmax").suffix(" /日").max_decimals(2));
+                ui.add(egui::Slider::new(&mut view.bio_grazing_per_day, 0.0..=3.0).text("摂食 Gmax").suffix(" /日").max_decimals(2));
+                ui.add(egui::Slider::new(&mut view.bio_sink_m_per_day, 0.0..=10.0).text("沈降").suffix(" m/日").max_decimals(1));
+            });
+        });
+        ui.separator();
+        ui.checkbox(&mut view.show_plankton_map, "表層 P ヒートマップを 3D 表示");
+        ui.add_enabled_ui(view.show_plankton_map, |ui| {
+            ui.add(egui::Slider::new(&mut view.plankton_map_depth_m, 0.0..=500.0).text("マップの深さ").suffix(" m").max_decimals(0));
+        });
+        ui.add(egui::Slider::new(&mut view.plankton_reference_mmol, 0.2..=5.0).text("色スケール").suffix(" mmol/m³").max_decimals(1));
+        ui.add(egui::Slider::new(&mut view.plankton_gate_mmol, 0.0..=3.0).text("ブルーム抽出しきい値").suffix(" mmol/m³").max_decimals(2));
+        ui.separator();
+        // 統計（クロロフィル換算も併記）。換算係数はアンカーに使った
+        // 設定値（input.observations.chlorophyll.c_chl_g_g）を使う。
+        let bio = &stats.bio;
+        let conversion = stats.chl.as_ref()
+            .map(|info| info.mg_to_mmol_n as f64)
+            .filter(|value| *value > 0.0)
+            .unwrap_or(CHL_MG_TO_MMOL_N);
+        let c_chl_ratio = stats.chl.as_ref()
+            .map(|info| info.c_chl_g_g)
+            .filter(|value| *value > 0.0)
+            .unwrap_or(50.0);
+        let chl_mean = bio.surface_mean_p as f64 / conversion;
+        let chl_max = bio.surface_max_p as f64 / conversion;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("表層平均 P {:.2}", bio.surface_mean_p)).small().monospace().color(GREEN));
+            ui.label(egui::RichText::new(format!("最大 {:.2}", bio.surface_max_p)).small().monospace().color(TEXT));
+            ui.label(egui::RichText::new(format!("ブルーム面積 {:.0}%", bio.bloom_fraction * 100.0)).small().monospace().color(GREEN));
+            ui.label(egui::RichText::new(format!("生物時間 {:.2} 日", bio.bio_days)).small().monospace().color(CYAN));
+        });
+        ui.label(egui::RichText::new(format!(
+            "クロロフィル換算: 平均 {:.2} / 最大 {:.2} mg/m³（C:Chl={:.0}・Redfield 比の仮定換算）",
+            chl_mean, chl_max, c_chl_ratio
+        )).small().monospace().color(DIM));
+        // 表層平均 P のスパークライン。
+        if stats.bio_history.len() >= 2 {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, egui::CornerRadius::same(4), TROUGH);
+            let max = stats.bio_history.iter().copied().fold(0.1_f32, f32::max);
+            let n = stats.bio_history.len();
+            let points: Vec<egui::Pos2> = stats.bio_history.iter().enumerate().map(|(i, &value)| {
+                let x = rect.left() + rect.width() * i as f32 / (n - 1) as f32;
+                let y = rect.bottom() - (value / max).clamp(0.0, 1.0) * (rect.height() - 4.0) - 2.0;
+                egui::pos2(x, y)
+            }).collect();
+            for pair in points.windows(2) {
+                painter.line_segment([pair[0], pair[1]], egui::Stroke::new(1.5, GREEN));
+            }
+            painter.text(egui::pos2(rect.right() - 3.0, rect.top() + 2.0), egui::Align2::RIGHT_TOP, format!("max {:.2}", max), egui::FontId::monospace(9.0), DIM);
+        }
+        let reset_label = match view.plankton_source {
+            PlanktonSource::Npz => "生物をリセット（モデル初期値へ）",
+            _ => "生物をリセット（観測アンカーへ）",
+        };
+        if ui.button(reset_label).on_hover_text("初期場へ戻し、現在の流場からブルームを育て直します。アンカー済みなら衛星観測の初期場へ戻ります。").clicked() {
+            actions.bio_reset = true;
+        }
+        let note = match view.plankton_source {
+            PlanktonSource::Observation => "衛星観測スナップショット（固定）。時間発展はありません。衛星は表層のみで、以深は仮定プロファイルです。ソルバー・海流データは変更しません。",
+            PlanktonSource::NpzAnchored => "初期場は衛星観測アンカー。その後の時間発展は NPZ モデル（観測ではない）。栄養塩 N・動物プランクトン Z はモデル値。タイムラインシーク時は観測初期場へ戻ります。",
+            PlanktonSource::Npz => "プランクトンは海流に駆動されるモデル値で、観測ではありません。ソルバー・入力データは変更しません。",
+        };
+        ui.label(egui::RichText::new(note).small().color(DIM));
+    });
+}
+
+/// 鉛直プロファイル w(z) のチャート。各モデル層の水平平均（太線）と
+/// 最大上昇/下降（細線）を描き、深度バンドを青帯で重ねる。
+fn profile_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
+    header(ui, "鉛直プロファイル w(z)（どの深さで湧昇が卓越するか）", |ui| {
+        if stats.w_profile.is_empty() {
+            ui.label(egui::RichText::new("集計待ちです（約0.5秒ごとに更新）。").small().color(DIM));
+            return;
+        }
+        let max_depth = stats.w_profile.last().map(|layer| layer.depth_m).unwrap_or(view.max_depth_m).max(1.0);
+        let scale = stats.w_profile.iter().fold(0.1_f32, |acc, layer| {
+            acc.max(layer.max_up_mm_s.abs()).max(layer.max_down_mm_s.abs()).max(layer.mean_mm_s.abs())
+        });
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 150.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(6), TROUGH);
+        let left = rect.left() + 46.0;
+        let right = rect.right() - 10.0;
+        let cx = (left + right) * 0.5;
+        let half = ((right - left) * 0.5).max(1.0);
+        let y_of = |depth: f32| {
+            rect.top() + 8.0 + (depth / max_depth).clamp(0.0, 1.0) * (rect.height() - 16.0)
+        };
+        // 深度バンドの青帯。
+        let band = egui::Rect::from_min_max(
+            egui::pos2(left, y_of(view.depth_band.0)),
+            egui::pos2(right, y_of(view.depth_band.1)),
+        );
+        painter.rect_filled(band, egui::CornerRadius::ZERO, CYAN.gamma_multiply(0.08));
+        // ゼロ軸。
+        painter.line_segment(
+            [egui::pos2(cx, rect.top() + 6.0), egui::pos2(cx, rect.bottom() - 6.0)],
+            egui::Stroke::new(1.0, LINE),
+        );
+        for layer in &stats.w_profile {
+            let y = y_of(layer.depth_m);
+            let up_x = cx + (layer.max_up_mm_s / scale).clamp(-1.0, 1.0) * half;
+            painter.line_segment([egui::pos2(cx, y), egui::pos2(up_x, y)], egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.45)));
+            let down_x = cx + (layer.max_down_mm_s / scale).clamp(-1.0, 1.0) * half;
+            painter.line_segment([egui::pos2(cx, y), egui::pos2(down_x, y)], egui::Stroke::new(1.0, BLUE.gamma_multiply(0.45)));
+            let mean_x = cx + (layer.mean_mm_s / scale).clamp(-1.0, 1.0) * half;
+            let mean_color = if layer.mean_mm_s >= 0.0 { ORANGE } else { BLUE };
+            painter.line_segment([egui::pos2(cx, y), egui::pos2(mean_x, y)], egui::Stroke::new(3.0, mean_color));
+        }
+        painter.text(egui::pos2(rect.left() + 4.0, rect.top() + 8.0), egui::Align2::LEFT_CENTER, "0 m", egui::FontId::monospace(10.0), DIM);
+        painter.text(egui::pos2(rect.left() + 4.0, rect.bottom() - 8.0), egui::Align2::LEFT_CENTER, format!("{:.0} m", max_depth), egui::FontId::monospace(10.0), DIM);
+        painter.text(egui::pos2(right, rect.top() + 1.0), egui::Align2::RIGHT_TOP, format!("±{:.1} mm/s", scale), egui::FontId::monospace(10.0), DIM);
+        let hovered = response.hover_pos().and_then(|pointer| {
+            let depth = ((pointer.y - rect.top() - 8.0) / (rect.height() - 16.0)).clamp(0.0, 1.0) * max_depth;
+            stats.w_profile.iter().min_by(|a, b| {
+                (a.depth_m - depth).abs().total_cmp(&(b.depth_m - depth).abs())
+            })
+        });
+        let hover_text = match hovered {
+            Some(layer) => format!(
+                "{:.0} m: 平均 {:+.2} ・ 上昇最大 +{:.2} ・ 下降最大 {:.2} mm/s（海域 {} セル）",
+                layer.depth_m, layer.mean_mm_s, layer.max_up_mm_s, layer.max_down_mm_s, layer.water_cells
+            ),
+            None => "層にカーソルを合わせると値を表示します".to_owned(),
+        };
+        response.on_hover_text(hover_text);
+        ui.label(egui::RichText::new("太線=水平平均 ・ 細線=各層の最大上昇/下降 ・ 青帯=深度バンド。ゼロより右が上昇（湧昇卓越）。").small().color(DIM));
+    });
+}
+
+fn section_section(ui: &mut egui::Ui, view: &mut ViewState) {
+    header(ui, "鉛直断面カーテン", |ui| {
+        ui.checkbox(&mut view.section.enabled, "断面を表示");
+        ui.add_enabled_ui(view.section.enabled, |ui| {
+            ui.checkbox(&mut view.section.fill, "背景ヒートマップ（wなどの分布を半透明の面で表示）");
+            let mut axis = view.section.axis;
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut axis, SectionAxis::Longitude, "経度一定（南北）");
+                ui.radio_value(&mut axis, SectionAxis::Latitude, "緯度一定（東西）");
+            });
+            // 軸が変わったら位置を表示領域の中央へ戻す（ViewState 側で処理）。
+            view.set_section_axis(axis);
+            let (range, suffix) = match view.section.axis {
+                SectionAxis::Longitude => (view.display_lon, " °E"),
+                SectionAxis::Latitude => (view.display_lat, " °N"),
+            };
+            ui.add(egui::Slider::new(&mut view.section.position_deg, range.0..=range.1).text("断面位置").suffix(suffix).max_decimals(2));
+            view.clamp_section_position();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("色分け").small().color(DIM));
+                egui::ComboBox::from_id_salt("section_color")
+                    .selected_text(match view.section.color {
+                        SectionColor::Vertical => "鉛直流 w",
+                        SectionColor::Temperature => "水温",
+                        SectionColor::Speed => "流速",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut view.section.color, SectionColor::Vertical, "鉛直流 w");
+                        ui.selectable_value(&mut view.section.color, SectionColor::Temperature, "水温");
+                        ui.selectable_value(&mut view.section.color, SectionColor::Speed, "流速");
+                    });
+            });
+            ui.add(egui::Slider::new(&mut view.section.horizontal_samples, 8..=48).text("矢印密度"));
+        });
+        ui.label(egui::RichText::new("断面内の流向ベクトルと背景ヒートマップを表示します。上向き矢印＝湧昇。枠の目盛りは 500 m 間隔。表示領域で切り出されます。").small().color(DIM));
+    });
+}
+
+fn streamline_section(ui: &mut egui::Ui, view: &mut ViewState) {
+    header(ui, "流線と表示", |ui| {
+        let mut percent = view.flow_fraction * 100.0;
+        ui.add(egui::Slider::new(&mut percent, 5.0..=100.0).text("流線本数").suffix(" %").max_decimals(0));
+        view.set_fraction(percent / 100.0);
+        ui.add(egui::Slider::new(&mut view.trail_points, 8..=96).text("軌跡の長さ").suffix(" 点"));
+        ui.checkbox(&mut view.show_ocean_surface, "海面を表示");
+        ui.checkbox(&mut view.show_contours, "等深線を表示");
+    });
+}
+
+fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiActions) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click_and_drag());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(6), TROUGH);
+    for i in 0..=10 {
+        let x = rect.left() + rect.width() * i as f32 / 10.0;
+        painter.line_segment(
+            [egui::pos2(x, rect.bottom() - 7.0), egui::pos2(x, rect.bottom() - 2.0)],
+            egui::Stroke::new(1.0, LINE),
+        );
+    }
+    let span = (timeline.end_time - timeline.start_time).max(1.0e-9);
+    let frac = ((timeline.displayed_time - timeline.start_time) / span).clamp(0.0, 1.0) as f32;
+    let fill = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + rect.width() * frac, rect.bottom()));
+    painter.rect_filled(fill, egui::CornerRadius::same(6), CYAN.gamma_multiply(0.22));
+    let cx = rect.left() + rect.width() * frac;
+    painter.line_segment([egui::pos2(cx, rect.top() + 3.0), egui::pos2(cx, rect.bottom() - 3.0)], egui::Stroke::new(2.0, CYAN));
+    painter.circle_filled(egui::pos2(cx, rect.center().y), 5.0, CYAN);
+    if response.dragged() {
+        if let Some(p) = response.interact_pointer_pos() {
+            let gx = p.x.clamp(rect.left(), rect.right());
+            painter.line_segment([egui::pos2(gx, rect.top() + 3.0), egui::pos2(gx, rect.bottom() - 3.0)], egui::Stroke::new(2.0, ORANGE));
+        }
+    }
+    if response.hovered() {
+        painter.rect_stroke(rect, egui::CornerRadius::same(6), egui::Stroke::new(1.0, CYAN.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+    }
+    if response.clicked() || response.drag_stopped() {
+        if let Some(p) = response.interact_pointer_pos() {
+            actions.seek_fraction = Some(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
+        }
+    }
+}

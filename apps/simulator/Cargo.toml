@@ -16,6 +16,15 @@ s-sof = { path = "../../crates/s-sof" }
 s-metal = { path = "../../crates/s-metal" }
 s-cpu = { path = "../../crates/s-cpu" }
 s-renderer = { path = "../../crates/s-renderer" }
+# 表層プランクトン NPZ モデル（表示専用・海流に駆動される診断）。
+s-bio = { path = "../../crates/s-bio" }
+
+# Immediate-mode GUI for the control panel (core only; rendered with our own
+# small wgpu pipeline so no egui-wgpu/egui-winit version coupling is needed).
+egui = "0.33"
+
+# PNG export of the main view for slide creation (pure Rust, no system deps).
+png = "0.17"
 
 # Native NetCDF input; static feature avoids a separate NetCDF runtime install.
 netcdf = { version = "0.12", features = ["static"] }

@@ -70,9 +70,10 @@ impl LandMaskOperator {
 
         encoder.end_encoding();
 
-        command_buffer.commit();
-
-        command_buffer.wait_until_completed();
+        // Route through the context so a batched solver step does not pay a
+        // CPU/GPU wait for the mid-step mask pass. Outside batching (examples,
+        // tests, and the final pass of a solver step) this still waits.
+        context.submit(command_buffer);
 
         output
     }

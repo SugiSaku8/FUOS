@@ -1,14 +1,17 @@
 mod config;
+mod control_panel;
 mod dataset;
 mod diagnostics;
 mod pipeline;
 mod netcdf_pipeline;
+mod observation_pipeline;
 mod engine;
 mod generator_cli;
 mod grid_builder;
 mod source_bundle;
 mod render;
 mod time_finder;
+mod view_state;
 
 use anyhow::{Context, Result};
 use config::Config;
@@ -31,12 +34,20 @@ fn main() -> Result<()> {
     match command {
         Some("get") => {
             let rest = &args[1..];
-            if !rest.iter().any(|arg| arg == "--hycom") {
-                anyhow::bail!("get では --hycom を指定してください。例: cargo run -p simulator -- get --hycom");
+            let want_hycom = rest.iter().any(|arg| arg == "--hycom");
+            let want_chlorophyll = rest.iter().any(|arg| arg == "--chlorophyll");
+            if !want_hycom && !want_chlorophyll {
+                anyhow::bail!("get では --hycom または --chlorophyll を指定してください。例: cargo run -p simulator -- get --hycom --chlorophyll");
             }
             let config_arg = rest.iter().find(|arg| !arg.starts_with('-')).map(String::as_str).unwrap_or(DEFAULT_CONFIG);
             let force = rest.iter().any(|arg| arg == "--force");
-            return get_hycom(config_arg, force);
+            if want_hycom {
+                get_hycom(config_arg, force)?;
+            }
+            if want_chlorophyll {
+                get_chlorophyll(config_arg, force)?;
+            }
+            return Ok(());
         }
         Some("generate") => {
             let config_arg = args[1..].iter().find(|a| !a.starts_with('-')).map(String::as_str);
@@ -91,6 +102,17 @@ fn get_hycom(config_arg: &str, force: bool) -> Result<()> {
         .map(|nc| config.resolve(config.hycom_output_path(nc)).display().to_string())
         .unwrap_or_else(|| "input.netcdf 設定がありません".to_string()));
     netcdf_pipeline::download_hycom(&config, force)
+}
+
+/// 衛星クロロフィル観測の取得（HYCOM と同じく設定ファイル駆動・Rust/curl）。
+fn get_chlorophyll(config_arg: &str, force: bool) -> Result<()> {
+    let config = Config::load(config_arg)
+        .with_context(|| format!("設定ファイルを読み込めません: {config_arg}"))?;
+    println!("=== 衛星クロロフィル自動取得（Rust/curl・ERDDAP） ===");
+    println!("保存先: {}", config.input.observations.chlorophyll.as_ref()
+        .map(|chl| config.resolve(config.chlorophyll_output_path(chl)).display().to_string())
+        .unwrap_or_else(|| "input.observations.chlorophyll 設定がありません".to_string()));
+    observation_pipeline::download_chlorophyll(&config, force)
 }
 
 /// In --all, if terrain is present but the configured ocean data is missing, fetch HYCOM.
@@ -188,6 +210,6 @@ fn confirm(question: &str) -> Result<bool> {
     }
 }
 
-const HELP_TEXT: &str = "Suruga Ocean Simulator\n\nUsage:\n  cargo run -p simulator -- get --hycom [config.json] [--force]\n  cargo run -p simulator -- generate [config.json]\n  cargo run -p simulator -- diagnose [config.json] [--json report.json]\n  cargo run -p simulator -- simulate [config.json] [--fresh|--resume] [--cpu|--metal]\n  cargo run -p simulator -- --simulation [config.json] [--fresh|--resume] [--cpu|--metal]\n  cargo run -p simulator -- --all [config.json]\n  cargo run -p simulator -- --y [config.json]\n\nCommands:\n  get --hycom   Download the HYCOM subset for input.netcdf.region\n  generate      Prepare NetCDF inputs and generate input.sof\n  diagnose      Validate inputs and write diagnostics.json\n  simulate      Run only from an existing input.sof\n  --all         Run get-if-needed, generate, diagnose, and simulation\n  --y           Ask once; Y runs the full pipeline, N runs simulation only\n\nOptions:\n  --force       Re-download HYCOM even if the target file exists\n  --fresh       Ignore checkpoints and start from SOF initial state\n  --resume      Resume from the latest valid checkpoint\n  --cpu         Use the CPU reference solver\n  --metal       Use Apple Metal compute";
+const HELP_TEXT: &str = "Suruga Ocean Simulator\n\nUsage:\n  cargo run -p simulator -- get --hycom [--chlorophyll] [config.json] [--force]\n  cargo run -p simulator -- generate [config.json]\n  cargo run -p simulator -- diagnose [config.json] [--json report.json]\n  cargo run -p simulator -- simulate [config.json] [--fresh|--resume] [--cpu|--metal]\n  cargo run -p simulator -- --simulation [config.json] [--fresh|--resume] [--cpu|--metal]\n  cargo run -p simulator -- --all [config.json]\n  cargo run -p simulator -- --y [config.json]\n\nCommands:\n  get --hycom        Download the HYCOM subset for input.netcdf.region\n  get --chlorophyll  Download satellite chlorophyll for input.observations.chlorophyll\n  generate           Prepare NetCDF inputs and generate input.sof\n  diagnose           Validate inputs and write diagnostics.json\n  simulate           Run only from an existing input.sof\n  --all              Run get-if-needed, generate, diagnose, and simulation\n  --y                Ask once; Y runs the full pipeline, N runs simulation only\n\nOptions:\n  --force       Re-download HYCOM/chlorophyll even if the target file exists\n  --fresh       Ignore checkpoints and start from SOF initial state\n  --resume      Resume from the latest valid checkpoint\n  --cpu         Use the CPU reference solver\n  --metal       Use Apple Metal compute";
 
 fn print_help() { println!("{HELP_TEXT}"); }
