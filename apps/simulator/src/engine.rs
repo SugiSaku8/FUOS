@@ -15,6 +15,48 @@ use crate::{
     dataset::{DatasetBundle, TerrainData, write_result_package},
 };
 
+/// Representative along-estuary length [m] used to turn the subgrid estuary
+/// volume into an unresolved channel cross-section (A = V / L). This is a
+/// parameterization of the unresolved estuary, not an observation.
+const ESTUARY_LENGTH_M: f64 = 2000.0;
+
+/// Precomputed river source cells used to inject volume, freshwater, and heat
+/// into the ocean field each timestep. Each river is expanded horizontally by
+/// `spread_cells` and vertically by `depth_layers` top layers. Only cells that
+/// are wet and within the grid are kept.
+#[derive(Clone, Debug)]
+struct RiverCell {
+    /// 1D index in the [z][y][x] layout.
+    index: usize,
+    /// Cell volume [m^3]. Guards against degenerate cells.
+    volume_m3: f64,
+    /// Horizontal distance [m] from the river mouth. Used to taper the
+    /// outflow velocity so it weakens smoothly away from the mouth.
+    distance_m: f64,
+    /// Unit outflow direction (east, north): seaward at the mouth column,
+    /// radial away from the mouth for spread cells.
+    dir_u: f64,
+    dir_v: f64,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedRiver {
+    id: String,
+    cells: Vec<RiverCell>,
+    flow_m3_s: f64,
+    temperature_c: f64,
+    salinity_psu: f64,
+    /// Subgrid estuary volume [m^3] that the river flushes. Sets the tracer
+    /// and momentum exchange fraction f = Q*dt / estuary_volume.
+    estuary_volume_m3: f64,
+}
+
+/// Dimensionless estuary exchange fraction for one timestep, clamped to a
+/// stable maximum. Linear in dt (dt-consistent) until the 0.25 safety cap.
+fn exchange_fraction(per_cell_flow: f64, dt: f32, estuary_volume_m3: f64) -> f64 {
+    ((per_cell_flow * dt as f64) / estuary_volume_m3.max(1.0)).clamp(0.0, 0.25)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CheckpointMetadata {
     format: String,
@@ -42,6 +84,7 @@ pub struct SimulationEngine {
     /// per step (which previously dominated the CPU scalar-transport cost).
     scalar_depths: Vec<f32>,
     scalar_seabed: Vec<f32>,
+    rivers: Vec<PreparedRiver>,
     step: u64,
     time_seconds: f64,
     finished: bool,
@@ -107,6 +150,12 @@ impl SimulationEngine {
         }
 
         let (scalar_depths, scalar_seabed) = build_scalar_seabed(&field, &bundle.terrain);
+        let rivers = prepare_rivers(&config.simulation.rivers, &field, &scalar_depths, &scalar_seabed);
+        if !rivers.is_empty() {
+            let total_cells: usize = rivers.iter().map(|r| r.cells.len()).sum();
+            println!("[河川] {} river(s), {} cells: {}", rivers.len(), total_cells,
+                rivers.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", "));
+        }
         let state = match context.as_ref() {
             Some(context) => Some(GpuOceanState::from_ocean(context, &field)),
             None => None,
@@ -125,6 +174,7 @@ impl SimulationEngine {
             depths: bundle.depths,
             scalar_depths,
             scalar_seabed,
+            rivers,
             step,
             time_seconds,
             finished: false,
@@ -199,6 +249,7 @@ impl SimulationEngine {
 
             // One GPU->CPU sync per model timestep; no readback inside CFL subcycling.
             self.sync_cpu_field();
+            self.apply_river_sources(dt);
             self.advance_scalars(dt);
 
             if self.config.output.save_checkpoints
@@ -248,6 +299,65 @@ impl SimulationEngine {
             self.advance(self.config.simulation.steps_per_frame)?;
         }
         Ok(())
+    }
+
+    fn apply_river_sources(&mut self, dt: f32) {
+        if self.rivers.is_empty() || dt <= 0.0 { return; }
+        let cap = self.config.simulation.river_velocity_cap_m_s as f64;
+        let mut changed = false;
+        {
+            // Split borrow so velocity and both tracers can be updated together.
+            let (velocity, temperature, salinity) = self.field.split_tracers_mut();
+            let (uf, vf, _wf) = velocity.components_mut();
+            let u = uf.as_mut_slice();
+            let v = vf.as_mut_slice();
+            let t = temperature.field_mut().as_mut_slice();
+            let s = salinity.field_mut().as_mut_slice();
+            for river in &self.rivers {
+                let flow = river.flow_m3_s;
+                if river.cells.is_empty() || flow <= 0.0 { continue; }
+                let per_cell = flow / river.cells.len() as f64;
+                // Subgrid estuary exchange fraction (dt-consistent, capped).
+                let f = exchange_fraction(per_cell, dt, river.estuary_volume_m3);
+                if f <= 0.0 { continue; }
+                // Unresolved channel jet speed = Q / A_channel, A = V_est / L.
+                let channel_area = (river.estuary_volume_m3 / ESTUARY_LENGTH_M).max(1.0);
+                let jet = per_cell / channel_area;
+                for cell in &river.cells {
+                    if cell.index >= u.len() || cell.volume_m3 <= 1.0 { continue; }
+                    // Tracer mixing toward river values (freshwater, cool).
+                    t[cell.index] = (t[cell.index] as f64
+                        + f * (river.temperature_c - t[cell.index] as f64)) as f32;
+                    s[cell.index] = (s[cell.index] as f64
+                        + f * (river.salinity_psu - s[cell.index] as f64)) as f32;
+                    // Momentum: relax toward a seaward/radial jet, tapered with
+                    // distance. The per-step change is bounded by the config cap.
+                    let taper = (1.0 / (1.0 + cell.distance_m / 4000.0)).max(0.1);
+                    let speed = jet * taper;
+                    let tu = speed * cell.dir_u;
+                    let tv = speed * cell.dir_v;
+                    let mut du = f * (tu - u[cell.index] as f64);
+                    let mut dv = f * (tv - v[cell.index] as f64);
+                    let mag = (du * du + dv * dv).sqrt();
+                    if cap > 0.0 && mag > cap { let k = cap / mag; du *= k; dv *= k; }
+                    u[cell.index] = (u[cell.index] as f64 + du) as f32;
+                    v[cell.index] = (v[cell.index] as f64 + dv) as f32;
+                    changed = true;
+                }
+            }
+        }
+        // Persist the river momentum into the GPU state so the next solver step
+        // (and its pressure projection) sees it. Without this, sync_cpu_field
+        // would overwrite the CPU-only change on the following step. The fresh
+        // salinity anomaly then drives plume rise through the buoyancy operator;
+        // no artificial vertical velocity is injected.
+        if changed {
+            if let (Some(state), Some(context)) = (self.state.as_ref(), self.context.as_ref()) {
+                let vel = self.field.velocity();
+                state.velocity.u.upload(context, vel.u().time_slice(0).unwrap_or(&[]));
+                state.velocity.v.upload(context, vel.v().time_slice(0).unwrap_or(&[]));
+            }
+        }
     }
 
     fn advance_scalars(&mut self, dt: f32) {
@@ -504,6 +614,194 @@ fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// Precompute the ocean cells that each configured river injects into. Only
+/// wet cells that actually lie in the model grid are kept. `spread_cells`
+/// expands the injection horizontally; `depth_layers` expands it vertically
+/// from the surface down. If the configured mouth falls on a masked (land)
+/// HYCOM column — common at this coarse resolution — the mouth is relocated
+/// to the nearest wet column within a small search radius.
+fn prepare_rivers(
+    rivers: &[crate::config::RiverConfig],
+    field: &OceanField,
+    depths: &[f32],
+    seabed: &[f32],
+) -> Vec<PreparedRiver> {
+    let shape = field.velocity().grid().size();
+    let nx = shape[3]; let ny = shape[2]; let nz = shape[1];
+    if nx == 0 || ny == 0 || nz == 0 { return Vec::new(); }
+    let coords = field.coordinates();
+    let lon = coords.longitude();
+    let lat = coords.latitude();
+    let t = field.temperature().field().as_slice();
+    let s = field.salinity().field().as_slice();
+    let plane = nx * ny;
+    let mean_lat = lat.iter().copied().sum::<f64>() / lat.len().max(1) as f64;
+    let cos_lat = mean_lat.to_radians().cos().abs().max(1.0e-6);
+    let m_per_deg_lon = 111_320.0 * cos_lat;
+    let m_per_deg_lat = 110_540.0;
+    let step_lon = mean_step(lon).abs().max(1.0e-3);
+    let step_lat = mean_step(lat).abs().max(1.0e-3);
+    let dx = m_per_deg_lon * step_lon;
+    let dy = m_per_deg_lat * step_lat;
+    let mut out = Vec::with_capacity(rivers.len());
+    for river in rivers {
+        if !river.enabled { continue; }
+        let x0 = nearest_axis(lon, river.longitude).unwrap_or(0);
+        let y0 = nearest_axis(lat, river.latitude).unwrap_or(0);
+        let Some((mx, my)) = nearest_wet_column(
+            x0, y0, nx, ny, t, s, lon, lat,
+            river.longitude, river.latitude, m_per_deg_lon, m_per_deg_lat,
+        ) else {
+            println!("[河川] {} : 近傍に海域セルがないためスキップします", river.id);
+            continue;
+        };
+        let (seaward_u, seaward_v) = seaward_direction(
+            mx, my, nx, ny, t, s, seabed, dx, dy,
+        );
+        let spread = river.spread_cells;
+        let layers = river.depth_layers.max(1).min(nz);
+        let mut cells = Vec::new();
+        for yy in my.saturating_sub(spread)..=my.saturating_add(spread).min(ny - 1) {
+            for xx in mx.saturating_sub(spread)..=mx.saturating_add(spread).min(nx - 1) {
+                let dlon = lon[xx] - river.longitude;
+                let dlat = lat[yy] - river.latitude;
+                let dist_m = ((dlon * m_per_deg_lon).powi(2)
+                    + (dlat * m_per_deg_lat).powi(2)).sqrt();
+                let (dir_u, dir_v) = if xx == mx && yy == my {
+                    (seaward_u, seaward_v)
+                } else {
+                    let ex = dlon * m_per_deg_lon;
+                    let nv = dlat * m_per_deg_lat;
+                    let len = (ex * ex + nv * nv).sqrt();
+                    if len > 1.0 { (ex / len, nv / len) } else { (seaward_u, seaward_v) }
+                };
+                for z in 0..layers {
+                    let i = z * plane + yy * nx + xx;
+                    if i >= t.len() { continue; }
+                    if t[i] == 0.0 && s[i] == 0.0 { continue; } // land
+                    let dz = if z + 1 < nz {
+                        (depths[z + 1] as f64 - depths[z] as f64).abs().max(1.0)
+                    } else {
+                        250.0
+                    };
+                    let volume_m3 = (dx * dy * dz).max(1.0);
+                    cells.push(RiverCell {
+                        index: i,
+                        volume_m3,
+                        distance_m: dist_m,
+                        dir_u,
+                        dir_v,
+                    });
+                }
+            }
+        }
+        out.push(PreparedRiver {
+            id: river.id.clone(),
+            cells,
+            flow_m3_s: river.flow_m3_s,
+            temperature_c: river.temperature_c,
+            salinity_psu: river.salinity_psu,
+            estuary_volume_m3: river.estuary_volume_m3.max(1.0),
+        });
+    }
+    out
+}
+
+/// Find the nearest wet surface column to a configured river mouth. Returns
+/// the mouth column itself when it is already wet; otherwise searches an
+/// expanding box (radius 4 cells) and picks the wet column closest to the
+/// configured mouth in physical distance.
+#[allow(clippy::too_many_arguments)]
+fn nearest_wet_column(
+    x0: usize, y0: usize, nx: usize, ny: usize,
+    t: &[f32], s: &[f32], lon: &[f64], lat: &[f64],
+    mouth_lon: f64, mouth_lat: f64, m_per_deg_lon: f64, m_per_deg_lat: f64,
+) -> Option<(usize, usize)> {
+    let wet = |x: usize, y: usize| {
+        let i = y * nx + x;
+        i < t.len() && i < s.len() && !(t[i] == 0.0 && s[i] == 0.0)
+    };
+    if x0 < nx && y0 < ny && wet(x0, y0) { return Some((x0, y0)); }
+    let mut best = None;
+    let mut best_d = f64::INFINITY;
+    let radius = 4_i32;
+    for dyi in -radius..=radius {
+        for dxi in -radius..=radius {
+            let x = x0 as i32 + dxi;
+            let y = y0 as i32 + dyi;
+            if x < 0 || y < 0 || x >= nx as i32 || y >= ny as i32 { continue; }
+            let (x, y) = (x as usize, y as usize);
+            if !wet(x, y) { continue; }
+            let d = ((lon[x] - mouth_lon) * m_per_deg_lon).powi(2)
+                + ((lat[y] - mouth_lat) * m_per_deg_lat).powi(2);
+            if d < best_d { best_d = d; best = Some((x, y)); }
+        }
+    }
+    best
+}
+
+/// Unit seaward direction at a mouth column, pointing toward deeper water.
+/// Uses the local seabed gradient (deeper neighbours weighted more); falls
+/// back to the average direction of wet neighbours on flat bottoms, and to
+/// (0,0) for an isolated wet cell (tracer-only injection, no jet).
+#[allow(clippy::too_many_arguments)]
+fn seaward_direction(
+    mx: usize, my: usize, nx: usize, ny: usize,
+    t: &[f32], s: &[f32], seabed: &[f32], dx: f64, dy: f64,
+) -> (f64, f64) {
+    let wet = |x: usize, y: usize| {
+        let i = y * nx + x;
+        i < t.len() && i < s.len() && !(t[i] == 0.0 && s[i] == 0.0)
+    };
+    let bed = |x: usize, y: usize| seabed.get(y * nx + x).copied().unwrap_or(0.0) as f64;
+    let depth0 = -bed(mx, my);
+    let acc = |weight_deeper: bool| -> (f64, f64) {
+        let (mut du, mut dv) = (0.0, 0.0);
+        for dyi in -1_i32..=1 {
+            for dxi in -1_i32..=1 {
+                if dxi == 0 && dyi == 0 { continue; }
+                let x = mx as i32 + dxi;
+                let y = my as i32 + dyi;
+                if x < 0 || y < 0 || x >= nx as i32 || y >= ny as i32 { continue; }
+                let (x, y) = (x as usize, y as usize);
+                if !wet(x, y) { continue; }
+                let w = if weight_deeper { ((-bed(x, y)) - depth0).max(0.0) } else { 1.0 };
+                if w <= 0.0 { continue; }
+                let ex = dxi as f64 * dx;
+                let nv = dyi as f64 * dy;
+                let len = (ex * ex + nv * nv).sqrt().max(1.0e-9);
+                du += w * ex / len;
+                dv += w * nv / len;
+            }
+        }
+        (du, dv)
+    };
+    let (du, dv) = acc(true);
+    let len = (du * du + dv * dv).sqrt();
+    if len > 1.0e-9 { return (du / len, dv / len); }
+    let (du, dv) = acc(false);
+    let len = (du * du + dv * dv).sqrt();
+    if len > 1.0e-9 { (du / len, dv / len) } else { (0.0, 0.0) }
+}
+
+fn nearest_axis(axis: &[f64], value: f64) -> Option<usize> {
+    if axis.is_empty() { return None; }
+    let mut best = 0_usize;
+    let mut best_d = f64::INFINITY;
+    for (i, &a) in axis.iter().enumerate() {
+        let d = (a - value).abs();
+        if d < best_d { best_d = d; best = i; }
+    }
+    Some(best)
+}
+
+fn mean_step(axis: &[f64]) -> f64 {
+    if axis.len() < 2 { return 0.1; }
+    let mut sum = 0.0;
+    for pair in axis.windows(2) { sum += (pair[1] - pair[0]).abs(); }
+    sum / (axis.len() - 1) as f64
+}
+
 fn nearest_index(values: &[f32], value: f32) -> usize {
     values.iter().enumerate()
         .min_by(|(_, a), (_, b)| (**a - value).abs().total_cmp(&(**b - value).abs()))
@@ -578,6 +876,129 @@ mod tests {
         assert_eq!(minmod(-2.0, -3.0), -2.0);
         assert_eq!(minmod(2.0, -3.0), 0.0);
         assert_eq!(minmod(0.0, 3.0), 0.0);
+    }
+
+    #[test]
+    fn rivers_are_disabled_when_flag_is_false() {
+        let rivers = vec![crate::config::RiverConfig {
+            id: "test".to_string(), longitude: 138.0, latitude: 34.5,
+            flow_m3_s: 50.0, temperature_c: 15.0, salinity_psu: 0.0,
+            spread_cells: 0, depth_layers: 2, time_series_file: None,
+            estuary_volume_m3: 1.0e6, enabled: false,
+        }];
+        let out = prepare_rivers(&rivers, &dummy_field(), &dummy_depths(), &dummy_seabed());
+        assert!(out.is_empty(), "disabled river must be skipped");
+    }
+
+    #[test]
+    fn river_cells_are_restricted_to_top_layers() {
+        let rivers = vec![crate::config::RiverConfig {
+            id: "test".to_string(), longitude: 138.0, latitude: 34.5,
+            flow_m3_s: 50.0, temperature_c: 15.0, salinity_psu: 0.0,
+            spread_cells: 0, depth_layers: 2, time_series_file: None,
+            estuary_volume_m3: 1.0e6, enabled: true,
+        }];
+        let field = dummy_field();
+        let depths = dummy_depths();
+        let out = prepare_rivers(&rivers, &field, &depths, &dummy_seabed());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].cells.len(), 2, "depth_layers=2 must yield two surface cells");
+        // Both indices must lie in the two shallowest layers.
+        let plane = field.velocity().grid().size()[2] * field.velocity().grid().size()[3];
+        for cell in &out[0].cells {
+            assert!(cell.index < 2 * plane, "river cell must be in the top layers");
+            assert!(cell.volume_m3 > 1.0);
+        }
+    }
+
+    #[test]
+    fn exchange_fraction_is_dt_consistent_and_capped() {
+        // Small exchange: doubling dt doubles the fraction (dt-consistent).
+        let f1 = exchange_fraction(50.0, 0.01, 1.0e6);
+        let f2 = exchange_fraction(50.0, 0.02, 1.0e6);
+        assert!((f2 - 2.0 * f1).abs() < 1.0e-12, "fraction must be linear in dt");
+        assert!(f1 > 0.0 && f1 < 0.25);
+        // Huge flow / tiny volume saturates at the 0.25 stability cap.
+        assert_eq!(exchange_fraction(1.0e9, 1.0, 1.0), 0.25);
+        // Zero or negative dt yields no exchange.
+        assert_eq!(exchange_fraction(50.0, 0.0, 1.0e6), 0.0);
+    }
+
+    #[test]
+    fn mouth_relocates_to_nearest_wet_column() {
+        // Make the nearest column to the mouth dry (land) at every layer.
+        let mut field = dummy_field();
+        let nx = 4; let plane = 16;
+        // Mouth (138.0, 34.5) -> nearest column x=2 (lon 138.1), y=2 (lat 34.4).
+        let (mx, my) = (2, 2);
+        {
+            let (velocity, temperature, salinity) = field.split_tracers_mut();
+            let _ = velocity;
+            let t = temperature.field_mut().as_mut_slice();
+            let s = salinity.field_mut().as_mut_slice();
+            for z in 0..4 {
+                let i = z * plane + my * nx + mx;
+                t[i] = 0.0; s[i] = 0.0;
+            }
+        }
+        let rivers = vec![crate::config::RiverConfig {
+            id: "test".to_string(), longitude: 138.0, latitude: 34.5,
+            flow_m3_s: 50.0, temperature_c: 15.0, salinity_psu: 0.0,
+            spread_cells: 0, depth_layers: 2, time_series_file: None,
+            estuary_volume_m3: 1.0e6, enabled: true,
+        }];
+        let out = prepare_rivers(&rivers, &field, &dummy_depths(), &dummy_seabed());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].cells.len(), 2, "relocated mouth must still inject two layers");
+        for cell in &out[0].cells {
+            let col = cell.index % plane;
+            assert_ne!(col, my * nx + mx, "injection must avoid the dry mouth column");
+        }
+    }
+
+    #[test]
+    fn seaward_direction_points_toward_deeper_water() {
+        // 3x3 surface, all wet; seabed deepens to the south (larger y index).
+        let nx = 3; let ny = 3;
+        let t = vec![15.0_f32; 9];
+        let s = vec![34.0_f32; 9];
+        // bed[y*nx+x]: y=0 shallow (-100), y=1 (-500), y=2 deep (-2000).
+        let mut seabed = vec![0.0_f32; 9];
+        for y in 0..ny { for x in 0..nx { seabed[y * nx + x] = -100.0 - 900.0 * y as f32; } }
+        let (du, dv) = seaward_direction(1, 1, nx, ny, &t, &s, &seabed, 1000.0, 1000.0);
+        assert!(dv > 0.9, "seaward must point toward deeper (south) water, got {dv}");
+        assert!(du.abs() < 0.2, "no east-west preference on a symmetric slope");
+    }
+
+    fn dummy_field() -> OceanField {
+        use s_field::{BoundaryField, Coordinates, Field4D, Grid4D, Metadata, OceanField, SalinityField, TemperatureField, VelocityField};
+        let (nx, ny, nz) = (4, 4, 4);
+        let n = nx * ny * nz;
+        let grid = Grid4D::new([1, nz, ny, nx], [1.0, 250.0, 1000.0, 2000.0]);
+        let coordinates = Coordinates::new(
+            grid.clone(),
+            (0..ny).map(|i| 34.0 + i as f64 * 0.2).collect(),
+            (0..nx).map(|i| 137.5 + i as f64 * 0.3).collect(),
+            (0..nz).map(|i| i as f32 * 250.0).collect(),
+            vec![0.0],
+        );
+        let mut velocity = VelocityField::with_coordinates(grid.clone(), coordinates.clone());
+        velocity.u_mut().as_mut_slice().fill(0.0);
+        velocity.v_mut().as_mut_slice().fill(0.0);
+        velocity.w_mut().as_mut_slice().fill(0.0);
+        let temperature = TemperatureField::from_field(Field4D::from_vec(grid.clone(), vec![15.0; n]));
+        let salinity = SalinityField::from_field(Field4D::from_vec(grid.clone(), vec![34.0; n]));
+        OceanField::new(coordinates, Metadata::default(), velocity, temperature, salinity, BoundaryField::zeros(grid))
+    }
+
+    fn dummy_depths() -> Vec<f32> {
+        vec![0.0, 250.0, 500.0, 750.0]
+    }
+
+    fn dummy_seabed() -> Vec<f32> {
+        // Flat deep bottom over the 4x4x4 dummy grid (surface plane used for
+        // the seaward gradient). Flat -> falls back to wet-neighbour average.
+        vec![-1000.0; 64]
     }
 
     #[test]

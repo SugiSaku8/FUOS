@@ -2,6 +2,8 @@
 target/
 
 # Cargo
+# Local, machine-specific toolchain PATH override for the MCP shell.
+.cargo/
 
 # Python
 .venv/

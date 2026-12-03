@@ -117,6 +117,18 @@ impl VelocityField {
         &mut self.w
     }
 
+    /// Borrow the three components simultaneously as disjoint mutable refs.
+    ///
+    /// This lets a caller hold mutable slices of u, v and w at the same time
+    /// (e.g. when applying river momentum sources) without tripping the borrow
+    /// checker on repeated `u_mut()` / `v_mut()` calls.
+    #[inline]
+    pub fn components_mut(
+        &mut self,
+    ) -> (&mut ScalarField<f32>, &mut ScalarField<f32>, &mut ScalarField<f32>) {
+        (&mut self.u, &mut self.v, &mut self.w)
+    }
+
     /// Returns velocity by linear index.
     pub fn velocity_at_index(&self, time: usize, index: usize) -> Option<[f32; 3]> {
         Some([

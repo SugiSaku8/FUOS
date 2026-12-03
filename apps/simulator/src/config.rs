@@ -251,6 +251,13 @@ pub struct SimulationConfig {
     /// (CPU backend). Smaller means a more nearly divergence-free projection.
     #[serde(default = "default_pressure_tolerance")]
     pub pressure_tolerance: f32,
+    /// 河川流入ソース（淡水・熱量・体積）の配列。設定ファイルで任意に追加・
+    /// 削除できる。空配列（既定）では河川流入なし。
+    #[serde(default)]
+    pub rivers: Vec<RiverConfig>,
+    /// 河川流入によるセル内流速変化の上限 [m/s]。急激な変化を防ぐ安全弁。
+    #[serde(default = "default_river_velocity_cap")]
+    pub river_velocity_cap_m_s: f32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -289,6 +296,66 @@ fn default_vertical_viscosity() -> f32 { 1.0e-4 }
 fn default_bottom_drag() -> f32 { 2.5e-3 }
 fn default_pressure_max_sweeps() -> usize { 96 }
 fn default_pressure_tolerance() -> f32 { 1.0e-4 }
+fn default_river_velocity_cap() -> f32 { 0.05 }
+
+/// 河川流入の設定。
+///
+/// 流量 [m³/s]・水温 [°C]・塩分 [PSU] を指定する。流入位置（経度・緯度）に
+/// 最も近い海域セルの表層数層にソース項として加算する。設定ファイルで
+/// 追加・削除・編集でき、平年値と実観測時系列の両方をサポートする。
+///
+/// ## データソース
+/// - **平年値**（既定）: `flow_m3_s` / `temperature_c` を固定値で指定。
+///   例: 富士川 ≈50、安倍川 ≈30、大井川 ≈70、狩野川 ≈15 m³/s
+/// - **実観測時系列**: `time_series_file` に CSV を指定。
+///   フォーマット: `time,flow_m3_s,temperature_c`（ISO-8601時刻）。
+///   線形補間で任意時刻の値を取得。範囲外は端点固定。
+///   `cargo run -p simulator -- get --rivers` で国土交通省水文APIから
+///   取得できる（実装予定）。
+#[derive(Clone, Debug, Deserialize)]
+pub struct RiverConfig {
+    /// 識別子（ログと診断に使用）。
+    pub id: String,
+    /// 河口の経度 [°E]。
+    pub longitude: f64,
+    /// 河口の緯度 [°N]。
+    pub latitude: f64,
+    /// 流量 [m³/s]。`time_series_file` があれば初期値としてのみ使用。
+    #[serde(default = "default_river_flow")]
+    pub flow_m3_s: f64,
+    /// 河川水温 [°C]。`time_series_file` があれば初期値としてのみ使用。
+    #[serde(default = "default_river_temperature")]
+    pub temperature_c: f64,
+    /// 河川塩分 [PSU]。通常は 0（淡水）。
+    #[serde(default)]
+    pub salinity_psu: f64,
+    /// 流入を広げるセル半径（水平）。0なら単一セル、1なら3×3セル。
+    #[serde(default = "default_river_spread")]
+    pub spread_cells: usize,
+    /// 流入を及ぼす表層からの層数。既定2層。
+    #[serde(default = "default_river_depth_layers")]
+    pub depth_layers: usize,
+    /// 実観測時系列 CSV のパス（オプション）。設定があれば `flow_m3_s` /
+    /// `temperature_c` より優先される。
+    #[serde(default)]
+    pub time_series_file: Option<PathBuf>,
+    /// サブグリッド河口湾の体積 [m³]。河川が flushing する河口水量で、
+    /// トレーサーと運動量の交換率 f = Q·dt / estuary_volume を決める。
+    /// 粗い格子では河口を解像できないため、これは観測ではなく河口交換の
+    /// パラメタリゼーション。小さいほど河口セルが速く淡水化する。
+    #[serde(default = "default_river_estuary_volume")]
+    pub estuary_volume_m3: f64,
+    /// 有効/無効。
+    #[serde(default = "default_river_enabled")]
+    pub enabled: bool,
+}
+
+fn default_river_flow() -> f64 { 50.0 }
+fn default_river_temperature() -> f64 { 15.0 }
+fn default_river_spread() -> usize { 0 }
+fn default_river_depth_layers() -> usize { 2 }
+fn default_river_estuary_volume() -> f64 { 1.0e6 }
+fn default_river_enabled() -> bool { true }
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -434,6 +501,21 @@ impl Config {
             "simulation.pressure_max_sweeps は1..=4096にしてください");
         ensure!(self.simulation.pressure_tolerance.is_finite() && self.simulation.pressure_tolerance > 0.0,
             "simulation.pressure_tolerance は正の有限値にしてください");
+        ensure!(self.simulation.river_velocity_cap_m_s.is_finite() && self.simulation.river_velocity_cap_m_s >= 0.0,
+            "simulation.river_velocity_cap_m_s は0以上の有限値にしてください");
+        for (i, r) in self.simulation.rivers.iter().enumerate() {
+            ensure!(!r.id.trim().is_empty(), "simulation.rivers[{i}].id は空にできません");
+            ensure!(r.longitude.is_finite() && r.latitude.is_finite(),
+                "simulation.rivers[{i}].longitude/latitude は有限値にしてください");
+            ensure!(r.flow_m3_s.is_finite() && r.flow_m3_s >= 0.0,
+                "simulation.rivers[{i}].flow_m3_s は0以上の有限値にしてください");
+            ensure!(r.temperature_c.is_finite(),
+                "simulation.rivers[{i}].temperature_c は有限値にしてください");
+            ensure!(r.salinity_psu.is_finite() && r.salinity_psu >= 0.0,
+                "simulation.rivers[{i}].salinity_psu は0以上の有限値にしてください");
+            ensure!(r.estuary_volume_m3.is_finite() && r.estuary_volume_m3 > 0.0,
+                "simulation.rivers[{i}].estuary_volume_m3 は正の有限値にしてください");
+        }
         ensure!(self.render.contour_interval_m.is_finite() && self.render.contour_interval_m > 0.0,
             "render.contour_interval_m は正の有限値にしてください");
         ensure!(self.render.flow_line_count > 0, "render.flow_line_count は1以上にしてください");

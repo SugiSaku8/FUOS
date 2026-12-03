@@ -163,6 +163,19 @@ impl OceanField {
     pub fn has_scalar_field(&self, name: &str) -> bool {
         self.scalar_fields.contains_key(name)
     }
+    // -------------------------------------------------------------------------
+    // Split borrows
+    // -------------------------------------------------------------------------
+
+    /// 速度・水温・塩分の3つを同時に可変借用する。
+    /// これにより、借用チェッカーの制限を回避して、複数のフィールドを
+    /// 同時に更新できる。
+    pub fn split_tracers_mut(
+        &mut self,
+    ) -> (&mut VelocityField, &mut TemperatureField, &mut SalinityField) {
+        (&mut self.velocity, &mut self.temperature, &mut self.salinity)
+    }
+
     pub fn boundary(&self) -> &BoundaryField {
         &self.boundary
     }
