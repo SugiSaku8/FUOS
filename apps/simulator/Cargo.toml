@@ -30,3 +30,6 @@ png = "0.17"
 netcdf = { version = "0.12", features = ["static"] }
 # GeoTIFF reprojection/readback uses GDAL command-line tools (gdalwarp/gdal_translate),
 # avoiding gdal Rust binding incompatibilities across system GDAL releases.
+
+# HTTP client for fetching real-time river data (e.g., MLIT hydrological API).
+ureq = "2"

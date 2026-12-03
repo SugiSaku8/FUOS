@@ -1,6 +1,6 @@
-# Suruga Ocean Simulator (SOS)
+# Four-dimensional User-friendly Ocean Simulation (FUOS)
 
-Rust-based Suruga Bay ocean simulator and data preparation pipeline.
+Rust-based Four-dimensional User-friendly Ocean Simulation System and data preparation pipeline.
 
 ## Commands
 

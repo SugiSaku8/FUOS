@@ -308,10 +308,11 @@ fn default_river_velocity_cap() -> f32 { 0.05 }
 /// - **平年値**（既定）: `flow_m3_s` / `temperature_c` を固定値で指定。
 ///   例: 富士川 ≈50、安倍川 ≈30、大井川 ≈70、狩野川 ≈15 m³/s
 /// - **実観測時系列**: `time_series_file` に CSV を指定。
-///   フォーマット: `time,flow_m3_s,temperature_c`（ISO-8601時刻）。
-///   線形補間で任意時刻の値を取得。範囲外は端点固定。
-///   `cargo run -p simulator -- get --rivers` で国土交通省水文APIから
-///   取得できる（実装予定）。
+///   フォーマット: `time,flow_m3_s[,temperature_c]`（ISO-8601・UTC）。
+/// - **リアルタイムAPI**: `api_url` にエンドポイントを指定すると、
+///   起動時または定期実行時に HTTP GET でデータを取得し、`cache_file`
+///   に保存して使用する（例: 国交省リアルタイム水文API等）。
+///   取得に失敗した場合やキャッシュが有効な場合はキャッシュを使用する。
 #[derive(Clone, Debug, Deserialize)]
 pub struct RiverConfig {
     /// 識別子（ログと診断に使用）。
@@ -320,10 +321,10 @@ pub struct RiverConfig {
     pub longitude: f64,
     /// 河口の緯度 [°N]。
     pub latitude: f64,
-    /// 流量 [m³/s]。`time_series_file` があれば初期値としてのみ使用。
+    /// 流量 [m³/s]。`time_series_file` または `api_url` があれば初期値としてのみ使用。
     #[serde(default = "default_river_flow")]
     pub flow_m3_s: f64,
-    /// 河川水温 [°C]。`time_series_file` があれば初期値としてのみ使用。
+    /// 河川水温 [°C]。`time_series_file` または `api_url` があれば初期値としてのみ使用。
     #[serde(default = "default_river_temperature")]
     pub temperature_c: f64,
     /// 河川塩分 [PSU]。通常は 0（淡水）。
@@ -335,10 +336,17 @@ pub struct RiverConfig {
     /// 流入を及ぼす表層からの層数。既定2層。
     #[serde(default = "default_river_depth_layers")]
     pub depth_layers: usize,
-    /// 実観測時系列 CSV のパス（オプション）。設定があれば `flow_m3_s` /
-    /// `temperature_c` より優先される。
+    /// 実観測時系列 CSV のパス（オプション）。
     #[serde(default)]
     pub time_series_file: Option<PathBuf>,
+    /// リアルタイム水文APIのエンドポイント（オプション）。
+    /// 設定されていれば、起動時に取得して `cache_file` に保存する。
+    #[serde(default)]
+    pub api_url: Option<String>,
+    /// API取得データのキャッシュファイルパス（オプション）。
+    /// 未設定の場合は `<output_root>/cache/rivers/<id>.csv` が使用される。
+    #[serde(default)]
+    pub cache_file: Option<PathBuf>,
     /// サブグリッド河口湾の体積 [m³]。河川が flushing する河口水量で、
     /// トレーサーと運動量の交換率 f = Q·dt / estuary_volume を決める。
     /// 粗い格子では河口を解像できないため、これは観測ではなく河口交換の

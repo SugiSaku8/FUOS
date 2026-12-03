@@ -553,7 +553,8 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 // NPZ プランクトンモデルを表示中の海流で進める（表示専用）。
                 // 生物時間 = 実時間 × 加速倍率。表示停止中は生物時間も止める。
                 // 「衛星観測（固定）」ソースでは時間発展させない（スナップショット表示）。
-                bio.params.reaction.vmax_per_day = view.bio_growth_per_day as f64;
+                bio.params.reaction.p1_vmax_per_day = view.bio_growth_per_day as f64;
+                bio.params.reaction.p2_vmax_per_day = view.bio_growth_per_day as f64;
                 bio.params.reaction.gmax_per_day = view.bio_grazing_per_day as f64;
                 bio.params.sink_m_per_day = view.bio_sink_m_per_day as f64;
                 if view.plankton_source != PlanktonSource::Observation

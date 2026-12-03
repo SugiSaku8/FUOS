@@ -5,6 +5,7 @@ mod diagnostics;
 mod pipeline;
 mod netcdf_pipeline;
 mod observation_pipeline;
+mod river_series;
 mod engine;
 mod generator_cli;
 mod grid_builder;

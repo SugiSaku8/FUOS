@@ -49,6 +49,8 @@ struct PreparedRiver {
     /// Subgrid estuary volume [m^3] that the river flushes. Sets the tracer
     /// and momentum exchange fraction f = Q*dt / estuary_volume.
     estuary_volume_m3: f64,
+    /// Optional observed time series overriding the fixed flow/temperature.
+    series: Option<crate::river_series::RiverSeries>,
 }
 
 /// Dimensionless estuary exchange fraction for one timestep, clamped to a
@@ -85,6 +87,9 @@ pub struct SimulationEngine {
     scalar_depths: Vec<f32>,
     scalar_seabed: Vec<f32>,
     rivers: Vec<PreparedRiver>,
+    /// Epoch seconds of the HYCOM snapshot; river time series are evaluated at
+    /// this base time plus the elapsed simulation time.
+    river_base_time: f64,
     step: u64,
     time_seconds: f64,
     finished: bool,
@@ -150,7 +155,29 @@ impl SimulationEngine {
         }
 
         let (scalar_depths, scalar_seabed) = build_scalar_seabed(&field, &bundle.terrain);
-        let rivers = prepare_rivers(&config.simulation.rivers, &field, &scalar_depths, &scalar_seabed);
+        let mut rivers = prepare_rivers(&config.simulation.rivers, &field, &scalar_depths, &scalar_seabed);
+        let river_base_time = config.input.netcdf.as_ref()
+            .and_then(|n| n.hycom_time.as_deref())
+            .and_then(crate::river_series::parse_iso8601_to_epoch)
+            .unwrap_or(0.0);
+        for river in &mut rivers {
+            let Some(cfg) = config.simulation.rivers.iter().find(|r| r.id == river.id) else { continue; };
+            let Some(path) = cfg.time_series_file.as_ref() else { continue; };
+            let resolved = config.resolve(path);
+            match fs::read_to_string(&resolved) {
+                Ok(text) => match crate::river_series::RiverSeries::from_csv(&text) {
+                    Ok(series) => {
+                        println!("[河川] {} : 実観測時系列 {} 点を読み込み ({})",
+                            river.id, series.len(), resolved.display());
+                        river.series = Some(series);
+                    }
+                    Err(error) => println!("[河川] {} : 時系列を解析できません {}: {error}。平年値を使用します",
+                        river.id, resolved.display()),
+                },
+                Err(error) => println!("[河川] {} : 時系列ファイルを読めません {}: {error}。平年値を使用します",
+                    river.id, resolved.display()),
+            }
+        }
         if !rivers.is_empty() {
             let total_cells: usize = rivers.iter().map(|r| r.cells.len()).sum();
             println!("[河川] {} river(s), {} cells: {}", rivers.len(), total_cells,
@@ -175,6 +202,7 @@ impl SimulationEngine {
             scalar_depths,
             scalar_seabed,
             rivers,
+            river_base_time,
             step,
             time_seconds,
             finished: false,
@@ -304,6 +332,7 @@ impl SimulationEngine {
     fn apply_river_sources(&mut self, dt: f32) {
         if self.rivers.is_empty() || dt <= 0.0 { return; }
         let cap = self.config.simulation.river_velocity_cap_m_s as f64;
+        let wall_time = self.river_base_time + self.time_seconds;
         let mut changed = false;
         {
             // Split borrow so velocity and both tracers can be updated together.
@@ -314,7 +343,16 @@ impl SimulationEngine {
             let t = temperature.field_mut().as_mut_slice();
             let s = salinity.field_mut().as_mut_slice();
             for river in &self.rivers {
-                let flow = river.flow_m3_s;
+                // Observed time series (if present) overrides the fixed normal-year
+                // values at the current wall-clock time; NaN falls back to config.
+                let (flow, temperature_c) = match &river.series {
+                    Some(series) => {
+                        let (f, t) = series.sample(wall_time);
+                        (if f.is_finite() { f } else { river.flow_m3_s },
+                         if t.is_finite() { t } else { river.temperature_c })
+                    }
+                    None => (river.flow_m3_s, river.temperature_c),
+                };
                 if river.cells.is_empty() || flow <= 0.0 { continue; }
                 let per_cell = flow / river.cells.len() as f64;
                 // Subgrid estuary exchange fraction (dt-consistent, capped).
@@ -327,7 +365,7 @@ impl SimulationEngine {
                     if cell.index >= u.len() || cell.volume_m3 <= 1.0 { continue; }
                     // Tracer mixing toward river values (freshwater, cool).
                     t[cell.index] = (t[cell.index] as f64
-                        + f * (river.temperature_c - t[cell.index] as f64)) as f32;
+                        + f * (temperature_c - t[cell.index] as f64)) as f32;
                     s[cell.index] = (s[cell.index] as f64
                         + f * (river.salinity_psu - s[cell.index] as f64)) as f32;
                     // Momentum: relax toward a seaward/radial jet, tapered with
@@ -702,6 +740,7 @@ fn prepare_rivers(
             temperature_c: river.temperature_c,
             salinity_psu: river.salinity_psu,
             estuary_volume_m3: river.estuary_volume_m3.max(1.0),
+            series: None,
         });
     }
     out
@@ -884,6 +923,7 @@ mod tests {
             id: "test".to_string(), longitude: 138.0, latitude: 34.5,
             flow_m3_s: 50.0, temperature_c: 15.0, salinity_psu: 0.0,
             spread_cells: 0, depth_layers: 2, time_series_file: None,
+            api_url: None, cache_file: None,
             estuary_volume_m3: 1.0e6, enabled: false,
         }];
         let out = prepare_rivers(&rivers, &dummy_field(), &dummy_depths(), &dummy_seabed());
@@ -896,6 +936,7 @@ mod tests {
             id: "test".to_string(), longitude: 138.0, latitude: 34.5,
             flow_m3_s: 50.0, temperature_c: 15.0, salinity_psu: 0.0,
             spread_cells: 0, depth_layers: 2, time_series_file: None,
+            api_url: None, cache_file: None,
             estuary_volume_m3: 1.0e6, enabled: true,
         }];
         let field = dummy_field();
@@ -945,6 +986,7 @@ mod tests {
             id: "test".to_string(), longitude: 138.0, latitude: 34.5,
             flow_m3_s: 50.0, temperature_c: 15.0, salinity_psu: 0.0,
             spread_cells: 0, depth_layers: 2, time_series_file: None,
+            api_url: None, cache_file: None,
             estuary_volume_m3: 1.0e6, enabled: true,
         }];
         let out = prepare_rivers(&rivers, &field, &dummy_depths(), &dummy_seabed());
