@@ -6,8 +6,10 @@ pub struct FlowVertex {
 }
 
 impl FlowVertex {
-    pub const CYAN: [f32; 3] = [0.0, 0.9, 1.0];
-    pub const CONTOUR: [f32; 3] = [0.72, 0.82, 0.86];
+    // 海流（流線）をオレンジ系に変更し、地形や等高線と明確に区別できるようにする
+    pub const CYAN: [f32; 3] = [1.0, 0.55, 0.2];
+    // 等高線を白に変更し、どの深度・背景色でも視認性を高める
+    pub const CONTOUR: [f32; 3] = [1.0, 1.0, 1.0];
     pub fn layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<FlowVertex>() as u64,

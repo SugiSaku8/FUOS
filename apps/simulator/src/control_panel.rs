@@ -1,8 +1,11 @@
 //! SOS コントロールパネル（時間ファインダー窓を拡張した egui パネル）。
 //!
-//! 観測モード（海流 / 水温 / 湧昇 / 流速 / 起源）、深度バンド、湧昇抽出、
-//! 湧昇中心マーカーと TOP リスト、w(z) 鉛直プロファイル、鉛直断面カーテン
-//! （背景ヒートマップ付き）、流線本数・軌跡長、タイムラインシーク、表示停止などを
+//! 「観測 / 範囲・深度 / 河川 / 解析 / 地形・保存」の5タブと、ワンクリック
+//! 観察プリセット（淡水プルーム / 黒潮・流速 / 湧昇 / プランクトン）で、
+//! 長い一本スクロールではなく「やりたいこと」ごとに設定をまとめる。
+//! 色分けモード（海流 / 水温 / 湧昇 / 流速 / 起源 / プランクトン / 塩分）、
+//! 深度バンド、湧昇抽出、河川流入カードと塩分コントラスト調整、w(z) 鉛直
+//! プロファイル、鉛直断面カーテン、タイムラインシーク、表示停止などを
 //! 一つの窓からライブ操作できる。すべて表示専用で、ソルバーは変更しない。
 //!
 //! egui のコアだけを使い、 tessellate した三角形を自前の小さな wgpu
@@ -19,12 +22,14 @@ use winit::{
 };
 
 use s_renderer::flow_display::{
-    origin_depth_color, plankton_color, speed_color, temperature_anomaly_color, vertical_color,
+    origin_depth_color, plankton_color, salinity_color, speed_color, temperature_anomaly_color,
+    vertical_color,
 };
 use s_renderer::{BathymetryPalette, LandStyle, SectionAxis, SectionColor};
 
 use crate::view_state::{
-    BandPreset, PanelStats, PlanktonSource, Playback, TimelineInfo, UiActions, ViewMode, ViewState,
+    BandPreset, PanelStats, PanelTab, PlanktonSource, Playback, RiverInfo, TimelineInfo, UiActions,
+    ViewMode, ViewState,
 };
 use s_bio::CHL_MG_TO_MMOL_N;
 
@@ -688,14 +693,29 @@ fn build_ui(
         ui.add_space(2.0);
     });
 
+    egui::TopBottomPanel::top("presets").show(ctx, |ui| {
+        ui.add_space(4.0);
+        preset_strip(ui, view, stats);
+        ui.add_space(2.0);
+    });
+
+    egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+        ui.add_space(2.0);
+        tab_bar(ui, view, stats);
+        ui.add_space(4.0);
+    });
+
     egui::TopBottomPanel::bottom("timeline").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let pause_label = if view.playback == Playback::Paused { "表示を再開" } else { "表示を停止" };
+            let pause_label = if view.playback == Playback::Paused { "▶ 表示を再開" } else { "⏸ 表示を停止" };
             if ui.button(pause_label).on_hover_text("表示だけを凍結します。計算は裏で続きます。").clicked() {
                 view.toggle_playback();
             }
-            if ui.button("最新へ").on_hover_text("計算済みの最新時点まで表示を進めます。").clicked() {
+            if ui.button("⏮ 先頭へ").on_hover_text("シミュレーションの先頭時点へ戻ります。").clicked() {
+                actions.seek_start = true;
+            }
+            if ui.button("⏭ 最新へ").on_hover_text("計算済みの最新時点まで表示を進めます。").clicked() {
                 actions.seek_latest = true;
             }
             ui.label(egui::RichText::new(format!("履歴 {} 点 ・ 表示遅延 {:.0} 秒", timeline.history_len, timeline.delay_seconds)).small().color(DIM));
@@ -712,27 +732,35 @@ fn build_ui(
 
     egui::CentralPanel::default().show(ctx, |ui| {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            mode_section(ui, view);
-            ui.add_space(6.0);
-            bathymetry_section(ui, view, actions);
-            ui.add_space(6.0);
-            region_section(ui, view, stats);
-            ui.add_space(6.0);
-            band_section(ui, view, stats);
-            ui.add_space(6.0);
-            upwelling_section(ui, view, stats);
-            ui.add_space(6.0);
-            plankton_section(ui, view, stats, actions);
-            ui.add_space(6.0);
-            profile_section(ui, view, stats);
-            ui.add_space(6.0);
-            section_section(ui, view);
-            ui.add_space(6.0);
-            streamline_section(ui, view);
+            ui.label(egui::RichText::new(view.panel_tab.hint()).small().color(DIM));
+            ui.add_space(2.0);
+            match view.panel_tab {
+                PanelTab::Observe => {
+                    mode_section(ui, view);
+                    ui.add_space(6.0);
+                    streamline_section(ui, view);
+                }
+                PanelTab::Area => {
+                    band_section(ui, view, stats);
+                    ui.add_space(6.0);
+                    region_section(ui, view, stats);
+                }
+                PanelTab::Rivers => rivers_section(ui, view, stats),
+                PanelTab::Analysis => {
+                    upwelling_section(ui, view, stats);
+                    ui.add_space(6.0);
+                    profile_section(ui, view, stats);
+                    ui.add_space(6.0);
+                    section_section(ui, view);
+                    ui.add_space(6.0);
+                    plankton_section(ui, view, stats, actions);
+                }
+                PanelTab::Terrain => bathymetry_section(ui, view, actions),
+            }
             ui.add_space(8.0);
             ui.separator();
             ui.label(egui::RichText::new("すべての設定は表示のみ。ソルバー・入力データは変更しません。").small().color(DIM));
-            ui.label(egui::RichText::new("ショートカット: 1-6 観測モード ・ 0 湧昇解除 ・ R 全域表示 ・ P 表示停止/再開 ・ WASD+右ドラッグ カメラ").small().color(DIM));
+            ui.label(egui::RichText::new("ショートカット（メイン窓）: 1–7 色分けモード ・ 0 湧昇解除 ・ R 全域表示 ・ B 地形のみ ・ F PNG保存 ・ P 表示停止/再開 ・ WASD+右ドラッグ カメラ").small().color(DIM));
         });
     });
 }
@@ -743,8 +771,87 @@ fn header(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
         .show(ui, body);
 }
 
+/// ワンクリック観察プリセット（常時表示）。
+///
+/// 「何を見たいか」ごとにモード・深度バンド・色範囲を一度に設定し、
+/// 関連するタブへ自動で移動する。すべて表示専用で、ソルバーは不変。
+fn preset_strip(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("ワンクリック観察").small().strong().color(DIM));
+        let presets: [(&str, [f32; 3], &str); 4] = [
+            (
+                "淡水プルーム",
+                ViewMode::Salinity.accent(),
+                "塩分モード＋表層 0–200 m＋プルームが見やすい色範囲（30–34.5 PSU）を一度に設定します。「河川」タブへ移動し、河口ごとのズーム観察もできます。",
+            ),
+            (
+                "黒潮・流速",
+                ViewMode::Speed.accent(),
+                "流速モード＋表層バンド＋基準流速 1.5 m/s を一度に設定します。遅い=青 → 速い=赤 で黒潮の流軸を追えます。",
+            ),
+            (
+                "湧昇",
+                ViewMode::Upwelling.accent(),
+                "湧昇モード＋鉛直強調50×＋データ依存の抽出しきい値＋中心マーカー＋最強中心への断面を一度に設定します。",
+            ),
+            (
+                "プランクトン",
+                ViewMode::Plankton.accent(),
+                "プランクトンモード＋表層Pヒートマップ＋観測初期化NPZ＋時間加速を一度に設定し、表層バンドへ切り替えます。",
+            ),
+        ];
+        for (index, (label, accent, hover)) in presets.iter().enumerate() {
+            let accent = color32(*accent);
+            let button = egui::Button::new(
+                egui::RichText::new(format!("▶ {label}")).strong().size(13.0).color(egui::Color32::WHITE),
+            )
+            .fill(accent.gamma_multiply(0.22))
+            .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.8)));
+            if ui.add(button).on_hover_text(*hover).clicked() {
+                match index {
+                    0 => view.apply_salinity_preset(),
+                    1 => view.apply_speed_preset(),
+                    2 => view.apply_upwelling_preset(stats.max_up_mm_s, stats.hotspots.first()),
+                    _ => view.apply_plankton_preset(),
+                }
+            }
+        }
+        if ui.button("リセット").on_hover_text(
+            "色分け・深度バンド・表示領域・抽出・断面を既定へ戻します。流線本数・軌跡長・生物パラメータは保持。ソルバー・データは変更しません。",
+        ).clicked() {
+            view.reset_display();
+        }
+    });
+}
+
+/// パネルタブ。設定を「やりたいこと」ごとにまとめ、長い一本スクロールを避ける。
+fn tab_bar(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
+    ui.horizontal(|ui| {
+        let gaps = (PanelTab::ALL.len() - 1) as f32 * ui.spacing().item_spacing.x;
+        let width = ((ui.available_width() - gaps) / PanelTab::ALL.len() as f32).max(60.0);
+        for tab in PanelTab::ALL {
+            let selected = view.panel_tab == tab;
+            let label = if tab == PanelTab::Rivers {
+                let enabled = stats.rivers.iter().filter(|river| river.enabled).count();
+                if enabled > 0 { format!("河川 ({enabled})") } else { tab.label().to_owned() }
+            } else {
+                tab.label().to_owned()
+            };
+            let button = egui::Button::new(
+                egui::RichText::new(label).size(14.0).strong()
+                    .color(if selected { egui::Color32::WHITE } else { TEXT }),
+            )
+            .fill(if selected { CYAN.gamma_multiply(0.25) } else { CARD })
+            .stroke(egui::Stroke::new(1.0, if selected { CYAN } else { LINE }));
+            if ui.add_sized([width, 30.0], button).on_hover_text(tab.hint()).clicked() {
+                view.panel_tab = tab;
+            }
+        }
+    });
+}
+
 fn mode_section(ui: &mut egui::Ui, view: &mut ViewState) {
-    header(ui, "観測モード", |ui| {
+    header(ui, "色分けモード（何で色を付けるか）", |ui| {
         let modes = [
             ViewMode::Neutral,
             ViewMode::Temperature,
@@ -752,19 +859,26 @@ fn mode_section(ui: &mut egui::Ui, view: &mut ViewState) {
             ViewMode::Speed,
             ViewMode::Origin,
             ViewMode::Plankton,
+            ViewMode::Salinity,
         ];
-        for row in modes.chunks(2) {
+        for (row_index, row) in modes.chunks(2).enumerate() {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 8.0) * 0.5;
-                for &mode in row {
+                for (col_index, &mode) in row.iter().enumerate() {
+                    let key = row_index * 2 + col_index + 1;
                     let selected = view.mode == mode;
                     let accent = color32(mode.accent());
                     let fill = if selected { accent.gamma_multiply(0.28) } else { CARD };
                     let text_color = if selected { egui::Color32::WHITE } else { TEXT };
-                    let button = egui::Button::new(egui::RichText::new(mode.label()).size(15.0).color(text_color))
-                        .fill(fill)
-                        .stroke(egui::Stroke::new(1.0, if selected { accent } else { LINE }));
-                    if ui.add_sized([width, 30.0], button).on_hover_text(mode.description()).clicked() {
+                    let button = egui::Button::new(
+                        egui::RichText::new(format!("{key}  {}", mode.label())).size(15.0).color(text_color),
+                    )
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0, if selected { accent } else { LINE }));
+                    if ui.add_sized([width, 30.0], button)
+                        .on_hover_text(format!("{}（メイン窓のキー {key}）", mode.description()))
+                        .clicked()
+                    {
                         view.set_mode(mode);
                     }
                 }
@@ -839,6 +953,21 @@ fn legend(ui: &mut egui::Ui, view: &mut ViewState) {
                 });
             });
             ui.label(egui::RichText::new("ブルームが黄緑で光ります。衛星クロロフィル観測があれば初期場は観測アンカー（以深は仮定プロファイル）。データソースはプランクトンセクションで切替できます。").small().color(DIM));
+        }
+        ViewMode::Salinity => {
+            let lo = view.salinity_min_psu;
+            let hi = view.salinity_max_psu;
+            gradient_strip(ui, 14.0, |t| salinity_color(lo + (hi - lo) * t, lo, hi));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("{:.1} PSU（淡水）", lo)).small().monospace().color(BLUE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("{:.1} PSU（海水）", hi)).small().monospace().color(RED));
+                });
+            });
+            ui.label(egui::RichText::new("青=淡水 / 白=混合 / 赤=海水。外洋は約 34.5 PSU なので、色範囲を狭めるほど河川の淡水プルームがくっきり見えます。").small().color(DIM));
+            if ui.small_button("「河川」タブで色範囲・抽出を調整 →").on_hover_text("塩分コントラストのスライダー・自動コントラスト・淡水抽出は「河川」タブにまとまっています。").clicked() {
+                view.panel_tab = PanelTab::Rivers;
+            }
         }
     }
 }
@@ -941,10 +1070,17 @@ fn bathymetry_section(ui: &mut egui::Ui, view: &mut ViewState, actions: &mut UiA
 fn region_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
     header(ui, "表示領域（この範囲だけ表示）", |ui| {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("全域").on_hover_text("計算領域全体を表示します（キー R）。").clicked() {
+            let is_full = !view.region_active();
+            let full_btn = egui::Button::new("全域 (R)")
+                .fill(if is_full { CYAN.gamma_multiply(0.25) } else { CARD })
+                .stroke(egui::Stroke::new(1.0, if is_full { CYAN } else { LINE }));
+            if ui.add(full_btn).on_hover_text("計算領域全体を表示します（キー R）。").clicked() {
                 view.reset_region();
             }
-            if ui.button("中央半分").on_hover_text("計算領域の中央半分だけを表示します。").clicked() {
+            let half_btn = egui::Button::new("中央半分")
+                .fill(if !is_full { CYAN.gamma_multiply(0.25) } else { CARD })
+                .stroke(egui::Stroke::new(1.0, if !is_full { CYAN } else { LINE }));
+            if ui.add(half_btn).on_hover_text("計算領域の中央半分だけを表示します。").clicked() {
                 view.apply_region_center_half();
             }
             let badge = if view.region_active() { ("切り出し中", ORANGE) } else { ("全域", DIM) };
@@ -954,10 +1090,14 @@ fn region_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
         let mut lon1 = view.display_lon.1;
         let mut lat0 = view.display_lat.0;
         let mut lat1 = view.display_lat.1;
-        ui.add(egui::Slider::new(&mut lon0, view.lon_range.0..=view.lon_range.1).text("西端").suffix(" °E").max_decimals(2));
-        ui.add(egui::Slider::new(&mut lon1, view.lon_range.0..=view.lon_range.1).text("東端").suffix(" °E").max_decimals(2));
-        ui.add(egui::Slider::new(&mut lat0, view.lat_range.0..=view.lat_range.1).text("南端").suffix(" °N").max_decimals(2));
-        ui.add(egui::Slider::new(&mut lat1, view.lat_range.0..=view.lat_range.1).text("北端").suffix(" °N").max_decimals(2));
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut lon0, view.lon_range.0..=view.lon_range.1).text("西端").suffix(" °E").max_decimals(2));
+            ui.add(egui::Slider::new(&mut lon1, view.lon_range.0..=view.lon_range.1).text("東端").suffix(" °E").max_decimals(2));
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut lat0, view.lat_range.0..=view.lat_range.1).text("南端").suffix(" °N").max_decimals(2));
+            ui.add(egui::Slider::new(&mut lat1, view.lat_range.0..=view.lat_range.1).text("北端").suffix(" °N").max_decimals(2));
+        });
         view.set_region(lon0, lon1, lat0, lat1);
         ui.label(egui::RichText::new(format!(
             "表示: {:.2}–{:.2}°E / {:.2}–{:.2}°N ・ シード {} 本",
@@ -971,19 +1111,173 @@ fn band_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
     header(ui, "深度バンド（この深さ帯の流線だけ表示）", |ui| {
         ui.horizontal_wrapped(|ui| {
             for preset in [BandPreset::All, BandPreset::Surface, BandPreset::Middle, BandPreset::Deep] {
-                if ui.button(preset.label()).clicked() {
+                let selected = match preset {
+                    BandPreset::All => view.depth_band.0 == 0.0 && view.depth_band.1 == view.max_depth_m,
+                    BandPreset::Surface => view.depth_band.0 == 0.0 && view.depth_band.1 <= 200.0,
+                    BandPreset::Middle => view.depth_band.0 >= 200.0 && view.depth_band.1 <= 1000.0,
+                    BandPreset::Deep => view.depth_band.0 >= 1000.0,
+                };
+                let btn = egui::Button::new(preset.label())
+                    .fill(if selected { CYAN.gamma_multiply(0.25) } else { CARD })
+                    .stroke(egui::Stroke::new(1.0, if selected { CYAN } else { LINE }));
+                if ui.add(btn).clicked() {
                     view.apply_band_preset(preset);
                 }
             }
         });
         let mut shallow = view.depth_band.0;
         let mut deep = view.depth_band.1;
-        ui.add(egui::Slider::new(&mut shallow, 0.0..=view.max_depth_m).text("浅い側").suffix(" m").max_decimals(0));
-        ui.add(egui::Slider::new(&mut deep, 0.0..=view.max_depth_m).text("深い側").suffix(" m").max_decimals(0));
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut shallow, 0.0..=view.max_depth_m).text("浅い側").suffix(" m").max_decimals(0));
+            ui.add(egui::Slider::new(&mut deep, 0.0..=view.max_depth_m).text("深い側").suffix(" m").max_decimals(0));
+        });
         view.set_band(shallow, deep);
         ui.label(egui::RichText::new(format!("表示: {:.0} – {:.0} m ・ シード {} 本", view.depth_band.0, view.depth_band.1, stats.band_seed_count)).small().color(CYAN));
         ui.label(egui::RichText::new("深度で流線を絞り込みます（計算は変わりません）。モデル層は 250 m 間隔です。").small().color(DIM));
     });
+}
+
+/// 河川タブ: 淡水プルーム観察の入口・塩分コントラスト・河川カード。
+///
+/// 河川の設定（流量・水温・有効/無効）は設定ファイル由来で、ここは
+/// 状態の確認と「観察のしかた」の操作に徹する。すべて表示専用。
+fn rivers_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
+    header(ui, "淡水プルーム観察（河川流入を色で追う）", |ui| {
+        let preset = egui::Button::new(
+            egui::RichText::new("▶ 淡水プルーム観察を開始（ワンクリック設定）").strong().size(14.0).color(egui::Color32::WHITE),
+        )
+        .fill(BLUE.gamma_multiply(0.30))
+        .stroke(egui::Stroke::new(1.0, BLUE));
+        if ui.add(preset).on_hover_text(
+            "塩分モード・表層バンド（0–200 m）・プルームが見やすい色範囲（30–34.5 PSU）を一度に設定し、湧昇抽出や断面はオフにします。",
+        ).clicked() {
+            view.apply_salinity_preset();
+        }
+        ui.label(egui::RichText::new("河川から入った淡水は塩分を下げるので、塩分モードで青いプルームとして見えます。陸地では赤いビーコン（河口）と青い河川ラインが目印です（スタイライズ表示）。").small().color(DIM));
+        if view.mode != ViewMode::Salinity {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("現在のモードは「{}」。プルームを見るには塩分モードへ。", view.mode.label())).small().color(ORANGE));
+                if ui.small_button("塩分モードへ（キー 7）").clicked() {
+                    view.set_mode(ViewMode::Salinity);
+                }
+            });
+        }
+    });
+    ui.add_space(6.0);
+    salinity_contrast_section(ui, view, stats);
+    ui.add_space(6.0);
+    header(ui, "河川一覧（設定ファイル由来）", |ui| {
+        if stats.rivers.is_empty() {
+            ui.label(egui::RichText::new("河川流入が設定されていません。apps/simulator/config/simulator.json の simulation.rivers に追加してください。").small().color(ORANGE));
+        } else {
+            for river in &stats.rivers {
+                river_card(ui, view, river);
+                ui.add_space(4.0);
+            }
+        }
+        ui.label(egui::RichText::new("流量・水温・塩分は simulator.json の simulation.rivers で設定します（平年値 / 時系列CSV / 国交省水文API）。変更は設定ファイルを編集して再起動してください。").small().color(DIM));
+    });
+}
+
+/// 塩分カラーのコントラスト調整（プルームが見えるかの鍵）。
+///
+/// 外洋（約 34.5 PSU）とプルームの差は小さいので、色範囲を実データに
+/// 合わせて狭めるほど色変化が集中してくっきり見える。表示専用。
+fn salinity_contrast_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
+    header(ui, "塩分色のコントラスト（ここがプルームの見え方の鍵）", |ui| {
+        if let Some(surface) = &stats.surface_salinity {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("表層塩分（表示領域内）").small().color(DIM));
+                ui.label(egui::RichText::new(format!("最小 {:.2}", surface.min_psu)).small().monospace().color(BLUE));
+                ui.label(egui::RichText::new(format!("平均 {:.2}", surface.mean_psu)).small().monospace().color(TEXT));
+                ui.label(egui::RichText::new(format!("最大 {:.2} PSU", surface.max_psu)).small().monospace().color(RED));
+            });
+            let fraction = surface.fresh_fraction.clamp(0.0, 1.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, egui::CornerRadius::same(4), TROUGH);
+            if fraction > 0.0 {
+                let fill = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + rect.width() * fraction, rect.bottom()));
+                painter.rect_filled(fill, egui::CornerRadius::same(4), BLUE);
+            }
+            ui.label(egui::RichText::new(format!(
+                "淡水の影響（33 PSU 未満）: {:.1}% ・ 海域 {} セル",
+                fraction * 100.0, surface.water_cells
+            )).small().monospace().color(DIM));
+        } else {
+            ui.label(egui::RichText::new("表層塩分を集計中です（約0.5秒ごとに更新）。").small().color(DIM));
+        }
+        ui.separator();
+        let lo = view.salinity_min_psu;
+        let hi = view.salinity_max_psu;
+        gradient_strip(ui, 14.0, |t| salinity_color(lo + (hi - lo) * t, lo, hi));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("{:.1} PSU = 青（淡水）", lo)).small().monospace().color(BLUE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(format!("{:.1} PSU = 赤（海水）", hi)).small().monospace().color(RED));
+            });
+        });
+        let mut min = view.salinity_min_psu;
+        let mut max = view.salinity_max_psu;
+        ui.add(egui::Slider::new(&mut min, 0.0..=40.0).text("色範囲の下限（淡水側）").suffix(" PSU").max_decimals(1));
+        ui.add(egui::Slider::new(&mut max, 0.0..=40.0).text("色範囲の上限（海水側）").suffix(" PSU").max_decimals(1));
+        view.set_salinity_range(min, max);
+        ui.horizontal(|ui| {
+            let auto = egui::Button::new("自動コントラスト（今の海に合わせる）");
+            if ui.add_enabled(stats.surface_salinity.is_some(), auto).on_hover_text(
+                "表示領域内の表層塩分の実測最小・最大に合わせて色範囲を狭めます。プルームの小さな塩分差に色が集中します。",
+            ).clicked() {
+                if let Some(surface) = &stats.surface_salinity {
+                    view.auto_salinity_range(surface.min_psu, surface.max_psu);
+                }
+            }
+            if ui.button("プルーム標準（30–34.5）").on_hover_text("河川プルーム観察の標準色範囲へ戻します。").clicked() {
+                view.set_salinity_range(30.0, 34.5);
+            }
+        });
+        ui.add(egui::Slider::new(&mut view.salinity_gate_psu, 0.0..=35.0).text("淡水抽出（この塩分以下だけ描く）").suffix(" PSU").max_decimals(1));
+        ui.label(egui::RichText::new("抽出 0 でオフ。例えば 33 にすると淡水プルームの流線だけが残ります。色範囲・抽出とも表示専用で、データは変更しません。").small().color(DIM));
+    });
+}
+
+/// 河川1本の設定カード（状態の確認と河口ズーム観察）。
+fn river_card(ui: &mut egui::Ui, view: &mut ViewState, river: &RiverInfo) {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(egui::Stroke::new(1.0, if river.enabled { LINE } else { TROUGH }))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let status_color = if river.enabled { GREEN } else { DIM };
+                ui.label(egui::RichText::new("●").color(status_color));
+                ui.label(egui::RichText::new(&river.name).strong().size(15.0).color(if river.enabled { TEXT } else { DIM }))
+                    .on_hover_text(format!("設定キー: {}", river.id));
+                ui.label(egui::RichText::new(if river.enabled { "有効" } else { "無効" }).small().strong().color(status_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(river.source.label()).small().color(CYAN)).on_hover_text("流量データの出どころ（設定ファイル由来）");
+                });
+            });
+            ui.label(egui::RichText::new(format!(
+                "流量 {:.0} m³/s ・ 水温 {:.1} °C ・ 塩分 {:.1} PSU",
+                river.flow_m3_s, river.temperature_c, river.salinity_psu
+            )).monospace().size(12.5).color(TEXT));
+            ui.label(egui::RichText::new(format!(
+                "河口 {:.2}°E {:.2}°N ・ 注入 {} 層",
+                river.longitude, river.latitude, river.depth_layers
+            )).small().monospace().color(DIM));
+            ui.horizontal(|ui| {
+                let focus = egui::Button::new("この河口を観察（ズーム＋塩分モード）");
+                if ui.add_enabled(river.enabled, focus).on_hover_text(
+                    "表示領域を河口周辺に切り出し、塩分モード・表層バンド・プルーム色範囲に設定します。",
+                ).clicked() {
+                    view.apply_river_preset(river.longitude, river.latitude);
+                }
+                if !river.enabled {
+                    ui.label(egui::RichText::new("設定ファイルで enabled: true にすると流入します").small().color(DIM));
+                }
+            });
+        });
 }
 
 fn upwelling_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
@@ -1271,7 +1565,7 @@ fn section_section(ui: &mut egui::Ui, view: &mut ViewState) {
 }
 
 fn streamline_section(ui: &mut egui::Ui, view: &mut ViewState) {
-    header(ui, "流線と表示", |ui| {
+    header(ui, "流線の見た目（本数・軌跡長）", |ui| {
         let mut percent = view.flow_fraction * 100.0;
         ui.add(egui::Slider::new(&mut percent, 5.0..=100.0).text("流線本数").suffix(" %").max_decimals(0));
         view.set_fraction(percent / 100.0);
@@ -1282,6 +1576,9 @@ fn streamline_section(ui: &mut egui::Ui, view: &mut ViewState) {
 }
 
 fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiActions) {
+    // ドラッグ中の時刻表示用
+    let mut hover_time: Option<f64> = None;
+
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click_and_drag());
     let painter = ui.painter();
     painter.rect_filled(rect, egui::CornerRadius::same(6), TROUGH);
@@ -1299,18 +1596,33 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiA
     let cx = rect.left() + rect.width() * frac;
     painter.line_segment([egui::pos2(cx, rect.top() + 3.0), egui::pos2(cx, rect.bottom() - 3.0)], egui::Stroke::new(2.0, CYAN));
     painter.circle_filled(egui::pos2(cx, rect.center().y), 5.0, CYAN);
-    if response.dragged() {
+
+    if response.dragged() || response.hovered() {
         if let Some(p) = response.interact_pointer_pos() {
             let gx = p.x.clamp(rect.left(), rect.right());
-            painter.line_segment([egui::pos2(gx, rect.top() + 3.0), egui::pos2(gx, rect.bottom() - 3.0)], egui::Stroke::new(2.0, ORANGE));
+            let hover_frac = ((gx - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            hover_time = Some(timeline.start_time + hover_frac as f64 * span);
+            
+            if response.dragged() {
+                painter.line_segment([egui::pos2(gx, rect.top() + 3.0), egui::pos2(gx, rect.bottom() - 3.0)], egui::Stroke::new(2.0, ORANGE));
+            } else {
+                painter.line_segment([egui::pos2(gx, rect.top() + 3.0), egui::pos2(gx, rect.bottom() - 3.0)], egui::Stroke::new(1.0, CYAN.gamma_multiply(0.5)));
+            }
         }
     }
+    
     if response.hovered() {
         painter.rect_stroke(rect, egui::CornerRadius::same(6), egui::Stroke::new(1.0, CYAN.gamma_multiply(0.5)), egui::StrokeKind::Inside);
     }
+    
     if response.clicked() || response.drag_stopped() {
         if let Some(p) = response.interact_pointer_pos() {
             actions.seek_fraction = Some(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
         }
+    }
+
+    // ホバー時の時刻をツールチップとして表示
+    if let Some(time) = hover_time {
+        response.on_hover_text(format!("{:.2} 秒", time));
     }
 }

@@ -58,7 +58,7 @@
     "rivers": [
       { "id": "fuji_river",  "longitude": 138.64, "latitude": 35.11, "flow_m3_s": 50.0, "temperature_c": 15.0, "salinity_psu": 0.0, "depth_layers": 2, "enabled": true },
       { "id": "abe_river",   "longitude": 138.40, "latitude": 34.97, "flow_m3_s": 30.0, "temperature_c": 16.0, "salinity_psu": 0.0, "depth_layers": 2, "enabled": true },
-      { "id": "ooi_river",   "longitude": 138.17, "latitude": 34.64, "flow_m3_s": 70.0, "temperature_c": 16.5, "salinity_psu": 0.0, "depth_layers": 2, "enabled": true },
+      { "id": "ooi_river",   "longitude": 138.30, "latitude": 34.77, "flow_m3_s": 70.0, "temperature_c": 16.0, "salinity_psu": 0.0, "depth_layers": 2, "enabled": true },
       { "id": "kano_river",  "longitude": 138.84, "latitude": 35.02, "flow_m3_s": 15.0, "temperature_c": 15.5, "salinity_psu": 0.0, "depth_layers": 2, "enabled": true }
     ]
   },

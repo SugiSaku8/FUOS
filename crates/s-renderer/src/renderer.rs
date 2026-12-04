@@ -320,15 +320,16 @@ impl Renderer {
         V: bytemuck::Pod,
     {
         self.render_with_overlays(
-            terrain, ocean, contours, flow, particle_dots, None, section, None, velocity,
+            terrain, ocean, contours, flow, particle_dots, None, section, None, None, velocity,
         )
     }
 
-    /// 断面背景ヒートマップと湧昇中心マーカー付きで描画する。
+    /// 断面背景ヒートマップと湧昇中心マーカー、河川流入マーカー付きで描画する。
     ///
     /// - `section_fill`: 断面の半透明 TriangleList カーテン（wなどの面内分布）。
     /// - `upwelling`: 湧昇中心の鉛直マーカー（流線と同じ LineList）。
-    /// どちらも表示専用で、ソルバー・データには影響しない。
+    /// - `river_markers`: 河川流入位置を示すマーカー（LineList）。
+    /// どれも表示専用で、ソルバー・データには影響しない。
     pub fn render_with_overlays<V>(
         &mut self,
         terrain: &GpuMesh<V>,
@@ -339,6 +340,7 @@ impl Renderer {
         section_fill: Option<&GpuFlowMesh>,
         section: Option<&GpuFlowMesh>,
         upwelling: Option<&GpuFlowMesh>,
+        river_markers: Option<&GpuFlowMesh>,
         velocity: Option<&GpuVelocityMesh>,
     ) -> Result<()>
     where
@@ -360,7 +362,7 @@ impl Renderer {
 
         self.encode_scene(
             &mut encoder, &view, terrain, ocean, contours, flow, particle_dots,
-            section_fill, section, upwelling, velocity,
+            section_fill, section, upwelling, river_markers, velocity,
         );
 
         self.context.queue().submit(Some(encoder.finish()));
@@ -385,6 +387,7 @@ impl Renderer {
         section_fill: Option<&GpuFlowMesh>,
         section: Option<&GpuFlowMesh>,
         upwelling: Option<&GpuFlowMesh>,
+        river_markers: Option<&GpuFlowMesh>,
         velocity: Option<&GpuVelocityMesh>,
     ) -> Result<(u32, u32, Vec<u8>)>
     where
@@ -416,7 +419,7 @@ impl Renderer {
 
         self.encode_scene(
             &mut encoder, &view, terrain, ocean, contours, flow, particle_dots,
-            section_fill, section, upwelling, velocity,
+            section_fill, section, upwelling, river_markers, velocity,
         );
 
         let unpadded_bytes_per_row = width * 4;
@@ -500,6 +503,7 @@ impl Renderer {
         section_fill: Option<&GpuFlowMesh>,
         section: Option<&GpuFlowMesh>,
         upwelling: Option<&GpuFlowMesh>,
+        river_markers: Option<&GpuFlowMesh>,
         velocity: Option<&GpuVelocityMesh>,
     ) where
         V: bytemuck::Pod,
@@ -743,6 +747,41 @@ impl Renderer {
                 pass.set_bind_group(0, &self.camera_buffer.bind_group, &[]);
                 pass.set_vertex_buffer(0, upwelling.vertex_buffer().slice(..));
                 pass.draw(0..upwelling.vertex_count(), 0..1);
+            }
+        }
+
+        // --------------------------------------------------
+        // River Markers Pass（河川流入位置のマーカー）
+        // --------------------------------------------------
+        if let Some(river_markers) = river_markers {
+            if river_markers.vertex_count() > 0 {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("river_markers_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: self.depth.view(),
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+
+                pass.set_pipeline(&self.contour_pipeline);
+                pass.set_bind_group(0, &self.camera_buffer.bind_group, &[]);
+                pass.set_vertex_buffer(0, river_markers.vertex_buffer().slice(..));
+                pass.draw(0..river_markers.vertex_count(), 0..1);
             }
         }
 

@@ -4,6 +4,7 @@ use s_renderer::{
     GeoBounds, GeoConverter, GeoRegion, GpuFlowMesh, HeightMap, Renderer, TerrainMesh, TerrainVertex,
     build_plankton_surface_vertices, build_section_fill_vertices, build_section_vertices,
     camera_controller::CameraController, contour::generate_bathymetry_contours_with_scale,
+    flow::{FlowVertex},
     flow_generator::{FlowParticleSystem, Seafloor}, terrain::OceanSurfaceMesh,
     upwelling::{build_hotspot_vertices, find_hotspots_within, vertical_w_profile_within},
 };
@@ -27,7 +28,10 @@ use crate::{
     dataset::TerrainData,
     engine::SimulationEngine,
     time_finder::TimeFinder,
-    view_state::{ChlObservationInfo, PanelStats, PlanktonSource, Playback, TimelineInfo, ViewMode, ViewState},
+    view_state::{
+        ChlObservationInfo, PanelStats, PlanktonSource, Playback, RiverInfo, SurfaceSalinityStats,
+        TimelineInfo, ViewMode, ViewState,
+    },
 };
 
 struct SimulationSnapshot {
@@ -235,6 +239,8 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
         view.plankton_source = PlanktonSource::Npz;
     }
     stats.chl = chl_info;
+    // 河川流入の設定情報（パネルの「河川」タブに表示・読み取り専用）。
+    stats.rivers = config.simulation.rivers.iter().map(RiverInfo::from_config).collect();
     let mut last_plankton_source = view.plankton_source;
 
     let mut history: VecDeque<(u64, f64, s_field::OceanField)> = VecDeque::new();
@@ -276,6 +282,16 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     println!("Bathymetry contours: {} vertices", contour_vertices.len());
 
     let converter = GeoConverter::new(bounds, config.grid.world_scale);
+    let gpu_river_markers = create_river_markers(
+        renderer.device(),
+        &config.simulation.rivers,
+        &converter,
+        &seafloor,
+        config.grid.terrain_vertical_scale,
+    );
+    if let Some(ref markers) = gpu_river_markers {
+        println!("River markers: {} vertices", markers.vertex_count());
+    }
     let all_seeds = generate_seeds(
         &coordinates,
         &bounds,
@@ -332,7 +348,8 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
         coordinates.depth_levels()
     );
     println!("[6/7] 計算スレッドと描画を分離して起動します（描画遅延3秒 / 最大100 FPS）");
-    println!("      コントロールパネル: 観測モード(1-6) / 地形のみ(B) / PNG保存(F) / 湧昇解除(0) / 表示領域(Rで全域) / 深度バンド / 湧昇抽出 / 湧昇中心 / w(z)プロファイル / 鉛直断面 / プランクトン / タイムライン");
+    println!("      コントロールパネル: タブ（観測 / 範囲・深度 / 河川 / 解析 / 地形・保存）・ワンクリック観察（淡水プルーム / 湧昇 / プランクトン / 黒潮流速）・タイムライン");
+    println!("      ショートカット（メイン窓）: 1-7 観測モード / 0 湧昇解除 / B 地形のみ / F PNG保存 / R 全域 / P 表示停止");
 
     let mut last_frame = Instant::now();
     let mut next_frame = Instant::now();
@@ -412,9 +429,11 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     last_trail = view.trail_points;
                 }
 
-                // タイムラインシーク / 最新へのジャンプ。
+                // タイムラインシーク / 最新・先頭へのジャンプ。
                 let seek_index = if actions.seek_latest {
                     history.len().checked_sub(1)
+                } else if actions.seek_start {
+                    Some(0)
                 } else {
                     actions.seek_fraction.map(|fraction| {
                         ((history.len().saturating_sub(1)) as f64 * fraction as f64).round() as usize
@@ -580,6 +599,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 }
                 let plankton_field = bio.p_f32();
                 particles.set_plankton(&plankton_field);
+                particles.set_salinity(displayed_field.salinity().field().as_slice());
 
                 if view.playback == Playback::Live {
                     particles.update_styled(
@@ -735,6 +755,10 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     stats.w_profile =
                         vertical_w_profile_within(displayed_field.velocity(), Some(&seafloor), view.region());
 
+                    // 表層塩分のサマリ（淡水プルーム診断・表示専用）。
+                    stats.surface_salinity =
+                        surface_salinity_stats(&displayed_field, &seafloor, view.region());
+
                     // NPZ 統計と表層平均 P の時系列（表示用の診断）。
                     stats.bio = bio.stats();
                     stats.bio_history.push(stats.bio.surface_mean_p);
@@ -782,7 +806,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     pending_capture = false;
                     match renderer.capture_rgba(
                         &gpu_terrain, ocean, contours, flow_arg, dots_arg,
-                        section_fill_arg, section_arg, hotspot_arg, None,
+                        section_fill_arg, section_arg, hotspot_arg, gpu_river_markers.as_ref(), None,
                     ) {
                         Ok((w, h, rgba)) => match save_capture_png(&config, displayed_step, w, h, &rgba) {
                             Ok(path) => println!("PNG 保存: {} ({}×{})", path.display(), w, h),
@@ -801,6 +825,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     section_fill_arg,
                     section_arg,
                     hotspot_arg,
+                    gpu_river_markers.as_ref(),
                     None,
                 ) {
                     eprintln!("Render error: {error:#}");
@@ -820,6 +845,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                             PhysicalKey::Code(KeyCode::Digit4) => view.set_mode(ViewMode::Speed),
                             PhysicalKey::Code(KeyCode::Digit5) => view.set_mode(ViewMode::Origin),
                             PhysicalKey::Code(KeyCode::Digit6) => view.set_mode(ViewMode::Plankton),
+                            PhysicalKey::Code(KeyCode::Digit7) => view.set_mode(ViewMode::Salinity),
                             PhysicalKey::Code(KeyCode::Digit0) => view.release_upwelling(),
                             PhysicalKey::Code(KeyCode::KeyB) => view.set_bathymetry_enabled(!view.bathymetry.enabled),
                             PhysicalKey::Code(KeyCode::KeyF) => pending_capture = true,
@@ -835,6 +861,65 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
         }
     })?;
     Ok(())
+}
+
+/// 表示領域内の表層塩分サマリ（パネル診断用・表示専用）。
+///
+/// 海底サンプラーで陸地を除外し、海域水柱の表層（z=0）だけを集計する。
+/// 淡水の影響（塩分 33 PSU 未満の割合）も数える。ソルバー・データは不変。
+fn surface_salinity_stats(
+    field: &s_field::OceanField,
+    seafloor: &Seafloor,
+    region: GeoRegion,
+) -> Option<SurfaceSalinityStats> {
+    let coordinates = field.velocity().coordinates()?;
+    let nx = coordinates.width();
+    let ny = coordinates.height();
+    if nx == 0 || ny == 0 {
+        return None;
+    }
+    let salinity = field.salinity().field().as_slice();
+    if salinity.len() < nx * ny {
+        return None;
+    }
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    let mut sum = 0.0_f64;
+    let mut count = 0_usize;
+    let mut fresh = 0_usize;
+    for y in 0..ny {
+        let Some(lat) = coordinates.latitude_at(y) else { continue };
+        for x in 0..nx {
+            let Some(lon) = coordinates.longitude_at(x) else { continue };
+            if !region.contains(lon, lat) {
+                continue;
+            }
+            if seafloor.elevation_at(lon, lat) >= 0.0 {
+                continue; // 陸地
+            }
+            let value = salinity[y * nx + x];
+            if !value.is_finite() {
+                continue;
+            }
+            min = min.min(value);
+            max = max.max(value);
+            sum += value as f64;
+            count += 1;
+            if value < 33.0 {
+                fresh += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(SurfaceSalinityStats {
+        min_psu: min,
+        mean_psu: (sum / count as f64) as f32,
+        max_psu: max,
+        fresh_fraction: fresh as f32 / count as f32,
+        water_cells: count,
+    })
 }
 
 /// 現在のメインビューを PNG として保存する（スライド用）。
@@ -1069,4 +1154,95 @@ fn nearest_index(values: &[f32], value: f32) -> usize {
         .min_by(|(_, a), (_, b)| (**a - value).abs().total_cmp(&(**b - value).abs()))
         .map(|(index, _)| index)
         .unwrap_or(0)
+}
+
+/// 河川流入マーカー（表示専用の目印）。
+///
+/// 有効な河口ごとに:
+/// - 赤い垂直ビーコン（地表から立ち上がる線＋頂部の十字）で位置を遠くから示す
+/// - 青い河川ラインを河口から陸地側（最も標高が上がる方向）へ数ステップ描く
+/// 青いラインは地形標高に沿ったスタイライズ表示の目印であり、実際の
+/// 河道形状・流向を再現するものではない。ソルバー・入力データは不変。
+fn create_river_markers(
+    device: &wgpu::Device,
+    rivers: &[crate::config::RiverConfig],
+    geo_converter: &GeoConverter,
+    seafloor: &Seafloor,
+    vertical_scale: f32,
+) -> Option<GpuFlowMesh> {
+    let mut vertices = Vec::new();
+    let world_scale = geo_converter.scale().max(1.0);
+    let lift = world_scale * 0.0006; // 地形面のわずかに上（Zファイティング防止）
+    let beacon_height = world_scale * 0.03;
+    let arm = world_scale * 0.004;
+    let step_deg = 0.022_f64; // 約 2.4 km / ステップ
+    let line_offset = world_scale * 0.0006; // 河川ラインの太さ（平行3本）
+    let red = [1.0, 0.25, 0.2];
+    let blue = [0.30, 0.60, 1.0];
+
+    for river in rivers {
+        if !river.enabled {
+            continue;
+        }
+        let ground = seafloor.elevation_at(river.longitude, river.latitude).max(0.0);
+        let base = geo_converter.geo_to_world(river.longitude, river.latitude);
+        let base_y = ground * vertical_scale + lift;
+        let bottom = [base[0], base_y, base[2]];
+        let top = [base[0], base_y + beacon_height, base[2]];
+
+        // 赤いビーコン（垂直線）と頂部・地表の十字。
+        vertices.push(FlowVertex { position: bottom, color: red });
+        vertices.push(FlowVertex { position: top, color: red });
+        for center in [top, bottom] {
+            vertices.push(FlowVertex { position: [center[0] - arm, center[1], center[2]], color: red });
+            vertices.push(FlowVertex { position: [center[0] + arm, center[1], center[2]], color: red });
+            vertices.push(FlowVertex { position: [center[0], center[1], center[2] - arm], color: red });
+            vertices.push(FlowVertex { position: [center[0], center[1], center[2] + arm], color: red });
+        }
+
+        // 陸地側の探索: 8方位のうち最も標高が上がる方向へ河川ラインを伸ばす。
+        let mut best_dir = (0.0_f64, 1.0_f64); // 既定は北（内陸側）
+        let mut best_gain = f32::NEG_INFINITY;
+        for k in 0..8 {
+            let angle = std::f64::consts::TAU * k as f64 / 8.0;
+            let (east, north) = (angle.sin(), angle.cos());
+            let gain = seafloor.elevation_at(
+                river.longitude + east * step_deg,
+                river.latitude + north * step_deg,
+            );
+            if gain > best_gain {
+                best_gain = gain;
+                best_dir = (east, north);
+            }
+        }
+        // ワールド座標の方向（x=東, z=南）と垂直オフセット。
+        let dir_len = (best_dir.0 * best_dir.0 + best_dir.1 * best_dir.1).sqrt().max(1.0e-9);
+        let (wx, wz) = (best_dir.0 / dir_len, -best_dir.1 / dir_len);
+        let (px, pz) = (-wz as f32 * line_offset, wx as f32 * line_offset);
+
+        let mut prev = bottom;
+        for step in 1..=5 {
+            let lon = river.longitude + best_dir.0 * step_deg * step as f64;
+            let lat = river.latitude + best_dir.1 * step_deg * step as f64;
+            let elevation = seafloor.elevation_at(lon, lat);
+            if elevation < 0.0 {
+                break; // 水域に入ったらそこで止める（陸地だけに描く）
+            }
+            let mut next = geo_converter.geo_to_world(lon, lat);
+            next[1] = elevation * vertical_scale + lift;
+            for offset in [-1.0_f32, 0.0, 1.0] {
+                let a = [prev[0] + px * offset, prev[1], prev[2] + pz * offset];
+                let b = [next[0] + px * offset, next[1], next[2] + pz * offset];
+                vertices.push(FlowVertex { position: a, color: blue });
+                vertices.push(FlowVertex { position: b, color: blue });
+            }
+            prev = next;
+        }
+    }
+
+    if vertices.is_empty() {
+        None
+    } else {
+        Some(GpuFlowMesh::from_flow_vertices(device, &vertices))
+    }
 }

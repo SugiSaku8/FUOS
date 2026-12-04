@@ -25,6 +25,9 @@ pub enum ViewMode {
     /// 表層プランクトン（植物プランクトン P）の濃度。
     /// 低い=暗青緑 → 高い=黄緑。湧昇域のブルームと表層流の対応を見る。
     Plankton,
+    /// 塩分濃度 (PSU)。
+    /// 低い=青 → 高い=赤。河川流入による淡水プルームの拡散を観察する。
+    Salinity,
 }
 
 impl ViewMode {
@@ -36,6 +39,7 @@ impl ViewMode {
             Self::Speed => "流速",
             Self::Origin => "起源",
             Self::Plankton => "プランクトン",
+            Self::Salinity => "塩分",
         }
     }
 
@@ -47,6 +51,7 @@ impl ViewMode {
             Self::Speed => "水平流速の大きさで色分けします（青=遅い → 赤=速い）。",
             Self::Origin => "粒子の起源深度で色分けします（黄=浅い起源 / 紫=深い起源）。深い起源の水が浅い層に見えれば湧昇の証拠です。",
             Self::Plankton => "植物プランクトン濃度で色分けします（暗青緑=少ない → 黄緑=ブルーム）。衛星クロロフィル観測があれば初期場は観測アンカー（以深は仮定プロファイル）。時間発展は NPZ モデルです。",
+            Self::Salinity => "塩分濃度で色分けします（青=淡水 / 赤=高塩分）。河川流入による淡水プルームの拡散を観察します。",
         }
     }
 
@@ -59,6 +64,7 @@ impl ViewMode {
             Self::Speed => [0.55, 0.75, 0.25],
             Self::Origin => [0.62, 0.35, 0.95],
             Self::Plankton => [0.35, 0.85, 0.30],
+            Self::Salinity => [0.2, 0.5, 0.9],
         }
     }
 
@@ -70,6 +76,49 @@ impl ViewMode {
             Self::Speed => FlowColorMode::Speed,
             Self::Origin => FlowColorMode::OriginDepth,
             Self::Plankton => FlowColorMode::Plankton,
+            Self::Salinity => FlowColorMode::Salinity,
+        }
+    }
+}
+
+/// コントロールパネルのタブ（情報整理: 何を見る / どこを見る / 河川 / 詳細解析 / 地形）。
+/// 長い一本スクロールを避け、「やりたいこと」ごとに設定をまとめる。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelTab {
+    /// 観測モードと流線の見た目。
+    Observe,
+    /// 深度バンドと表示領域。
+    Area,
+    /// 河川流入と淡水プルーム。
+    Rivers,
+    /// 湧昇抽出・w(z)・断面・プランクトンモデル。
+    Analysis,
+    /// 海底地形ビューと PNG 保存。
+    Terrain,
+}
+
+impl PanelTab {
+    pub const ALL: [PanelTab; 5] = [
+        Self::Observe, Self::Area, Self::Rivers, Self::Analysis, Self::Terrain,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Observe => "観測",
+            Self::Area => "範囲・深度",
+            Self::Rivers => "河川",
+            Self::Analysis => "解析",
+            Self::Terrain => "地形・保存",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Observe => "色分けモードと流線の見た目",
+            Self::Area => "深度バンドと経度・緯度の切り出し",
+            Self::Rivers => "河川流入の状態と淡水プルームの観察",
+            Self::Analysis => "湧昇抽出・w(z)・鉛直断面・プランクトンモデル",
+            Self::Terrain => "海底地形ビューと PNG 書き出し",
         }
     }
 }
@@ -98,16 +147,16 @@ impl PlanktonSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Observation => "衛星観測（固定）",
-            Self::NpzAnchored => "観測初期化 NPZ",
-            Self::Npz => "純 NPZ モデル",
+            Self::NpzAnchored => "観測初期化モデル",
+            Self::Npz => "モデルのみ",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
             Self::Observation => "衛星クロロフィル観測のスナップショットをそのまま表示します。時間発展はありません。表層のみ観測で、以深は仮定プロファイルです。",
-            Self::NpzAnchored => "初期場は衛星クロロフィル観測でアンカー。その後の時間発展は NPZ モデル（観測ではない）。栄養塩 N・動物プランクトン Z はモデル値です。",
-            Self::Npz => "観測を使わない純粋なモデル値です。湧昇→栄養塩供給→ブルームの過程をゼロから育てます。",
+            Self::NpzAnchored => "初期場は衛星クロロフィル観測でアンカー。その後の時間発展は NPZD モデル（観測ではない）。栄養塩 N・動物プランクトン Z・砕屑物 D はモデル値です。",
+            Self::Npz => "観測を使わない純粋な NPZD モデル値です。湧昇→栄養塩供給→ブルームの過程をゼロから育てます。",
         }
     }
 }
@@ -196,6 +245,8 @@ impl BathymetryState {
 #[derive(Clone, Debug)]
 pub struct ViewState {
     pub mode: ViewMode,
+    /// コントロールパネルのタブ（情報整理）。
+    pub panel_tab: PanelTab,
     pub max_depth_m: f32,
     /// 描画する深度帯 (浅い側, 深い側) [m]。
     pub depth_band: (f32, f32),
@@ -252,6 +303,12 @@ pub struct ViewState {
     pub plankton_reference_mmol: f32,
     /// ブルーム抽出しきい値 [mmol/m³]。0 でオフ。
     pub plankton_gate_mmol: f32,
+    /// 塩分カラー範囲の下限 [PSU]（淡水側=青）。
+    pub salinity_min_psu: f32,
+    /// 塩分カラー範囲の上限 [PSU]（海水側=赤）。
+    pub salinity_max_psu: f32,
+    /// 塩分抽出しきい値 [PSU]。この濃度以下の線分だけ描く（淡水プルーム観察用）。0 でオフ。
+    pub salinity_gate_psu: f32,
 }
 
 impl ViewState {
@@ -266,6 +323,7 @@ impl ViewState {
         let max_depth_m = max_depth_m.max(1.0);
         Self {
             mode: ViewMode::Neutral,
+            panel_tab: PanelTab::Observe,
             max_depth_m,
             depth_band: (0.0, max_depth_m),
             vertical_boost: 1.0,
@@ -305,6 +363,9 @@ impl ViewState {
             plankton_map_depth_m: 0.0,
             plankton_reference_mmol: 1.0,
             plankton_gate_mmol: 0.0,
+            salinity_min_psu: 30.0,
+            salinity_max_psu: 34.5,
+            salinity_gate_psu: 0.0,
         }
     }
 
@@ -477,6 +538,7 @@ impl ViewState {
         if let Some(hotspot) = hotspot {
             self.focus_section_on(hotspot.longitude, hotspot.latitude);
         }
+        self.panel_tab = PanelTab::Analysis;
     }
 
     /// プランクトン観察のワンクリックプリセット（すべて表示のみ）。
@@ -494,6 +556,108 @@ impl ViewState {
             self.bio_time_scale = 20_000.0;
         }
         self.apply_band_preset(BandPreset::Surface);
+        self.panel_tab = PanelTab::Analysis;
+    }
+
+    /// 塩分カラー範囲を設定する（表示専用）。0–40 PSU にクランプし、
+    /// 順序を整え、最小幅 0.2 PSU を確保する。
+    pub fn set_salinity_range(&mut self, min_psu: f32, max_psu: f32) {
+        let mut lo = min_psu.clamp(0.0, 40.0);
+        let mut hi = max_psu.clamp(0.0, 40.0);
+        if lo > hi {
+            std::mem::swap(&mut lo, &mut hi);
+        }
+        if hi - lo < 0.2 {
+            let center = ((lo + hi) * 0.5).clamp(0.1, 39.9);
+            lo = center - 0.1;
+            hi = center + 0.1;
+            // f32 の丸めで幅が 0.2 をわずかに下回ることがあるため、
+            // 1 ulp ずつ持ち上げて最小幅を確実に保証する（即座に収束）。
+            while hi - lo < 0.2 {
+                hi = hi.next_up();
+            }
+        }
+        self.salinity_min_psu = lo;
+        self.salinity_max_psu = hi;
+    }
+
+    /// 現在の表層塩分の実測最小・最大から色範囲を自動調整する。
+    /// 上下に 0.25 PSU の余白をとり、最小幅 0.5 PSU を確保する。
+    pub fn auto_salinity_range(&mut self, data_min_psu: f32, data_max_psu: f32) {
+        if !data_min_psu.is_finite() || !data_max_psu.is_finite() {
+            return;
+        }
+        let mut lo = data_min_psu.min(data_max_psu) - 0.25;
+        let mut hi = data_min_psu.max(data_max_psu) + 0.25;
+        if hi - lo < 0.5 {
+            let center = (lo + hi) * 0.5;
+            lo = center - 0.25;
+            hi = center + 0.25;
+            while hi - lo < 0.5 {
+                hi = hi.next_up();
+            }
+        }
+        self.set_salinity_range(lo, hi);
+    }
+
+    /// 淡水プルーム観察のワンクリックプリセット（すべて表示のみ）。
+    ///
+    /// 塩分モード＋表層バンド＋プルームが見やすい色範囲（30–34.5 PSU）に
+    /// 一度に設定する。湧昇抽出・中心マーカー・断面はオフにして
+    /// プルーム観察に集中する。表示領域はユーザー設定を保持する。
+    pub fn apply_salinity_preset(&mut self) {
+        self.set_mode(ViewMode::Salinity);
+        self.apply_band_preset(BandPreset::Surface);
+        self.set_salinity_range(30.0, 34.5);
+        self.salinity_gate_psu = 0.0;
+        self.vertical_boost = 1.0;
+        self.gate_mm_s = 0.0;
+        self.upward_only = false;
+        self.show_hotspots = false;
+        self.section.enabled = false;
+        self.panel_tab = PanelTab::Rivers;
+    }
+
+    /// 特定の河口に注目してプルームを観察する。表示領域を河口周辺の
+    /// ボックス（±0.18° 経度 / ±0.15° 緯度）に切り出す（領域内にクランプ）。
+    pub fn apply_river_preset(&mut self, longitude: f64, latitude: f64) {
+        self.apply_salinity_preset();
+        self.set_region(longitude - 0.18, longitude + 0.18, latitude - 0.15, latitude + 0.15);
+    }
+
+    /// 黒潮・流速観察のワンクリックプリセット（すべて表示のみ）。
+    /// 流速モード＋表層バンド＋黒潮が見やすい基準流速に設定する。
+    pub fn apply_speed_preset(&mut self) {
+        self.set_mode(ViewMode::Speed);
+        self.apply_band_preset(BandPreset::Surface);
+        self.speed_reference_mps = 1.5;
+        self.vertical_boost = 1.0;
+        self.gate_mm_s = 0.0;
+        self.upward_only = false;
+        self.show_hotspots = false;
+        self.section.enabled = false;
+        self.panel_tab = PanelTab::Observe;
+    }
+
+    /// 表示設定を既定へ戻す（ソルバー・入力データは変更しない）。
+    /// 流線本数・軌跡長・生物パラメータなどユーザーの独立設定は保持する。
+    pub fn reset_display(&mut self) {
+        self.mode = ViewMode::Neutral;
+        self.apply_band_preset(BandPreset::All);
+        self.reset_region();
+        self.vertical_boost = 1.0;
+        self.gate_mm_s = 0.0;
+        self.upward_only = false;
+        self.vertical_reference_mm_s = 2.0;
+        self.speed_reference_mps = 1.0;
+        self.show_hotspots = false;
+        self.section.enabled = false;
+        self.set_salinity_range(30.0, 34.5);
+        self.salinity_gate_psu = 0.0;
+        self.plankton_gate_mmol = 0.0;
+        self.show_plankton_map = false;
+        self.bathymetry.enabled = false;
+        self.panel_tab = PanelTab::Observe;
     }
 
     /// 流線・粒子の表示スタイル。
@@ -509,6 +673,9 @@ impl ViewState {
             origin_reference_depth_m: self.max_depth_m,
             plankton_reference_mmol: self.plankton_reference_mmol.max(0.01),
             plankton_gate_mmol: self.plankton_gate_mmol.max(0.0),
+            salinity_min_psu: self.salinity_min_psu,
+            salinity_max_psu: self.salinity_max_psu,
+            salinity_gate_psu: self.salinity_gate_psu,
             region: self.region(),
         }
     }
@@ -643,6 +810,99 @@ pub struct PanelStats {
     pub bio_history: Vec<f32>,
     /// 衛星クロロフィル観測のメタ情報（読み込めた場合のみ）。
     pub chl: Option<ChlObservationInfo>,
+    /// 河川流入の設定情報（パネル表示用・起動時に設定から読む）。
+    pub rivers: Vec<RiverInfo>,
+    /// 表示領域内の表層塩分サマリ（淡水プルーム診断用・約0.5秒ごと更新）。
+    pub surface_salinity: Option<SurfaceSalinityStats>,
+}
+
+/// 河川流量のデータソース（設定由来・パネル表示用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiverSource {
+    /// 平年値（固定値）。
+    Normal,
+    /// 実観測時系列 CSV。
+    TimeSeries,
+    /// リアルタイム水文 API（取得してキャッシュ）。
+    Api,
+}
+
+impl RiverSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "平年値",
+            Self::TimeSeries => "時系列CSV",
+            Self::Api => "リアルタイムAPI",
+        }
+    }
+}
+
+/// 河川流入の設定情報（パネル表示用・読み取り専用）。
+#[derive(Clone, Debug)]
+pub struct RiverInfo {
+    pub id: String,
+    /// 表示名（既知の河川は日本語名）。
+    pub name: String,
+    pub enabled: bool,
+    pub longitude: f64,
+    pub latitude: f64,
+    pub flow_m3_s: f64,
+    pub temperature_c: f64,
+    pub salinity_psu: f64,
+    pub depth_layers: usize,
+    pub source: RiverSource,
+}
+
+impl RiverInfo {
+    pub fn from_config(cfg: &crate::config::RiverConfig) -> Self {
+        let source = if cfg.api_url.is_some() {
+            RiverSource::Api
+        } else if cfg.time_series_file.is_some() {
+            RiverSource::TimeSeries
+        } else {
+            RiverSource::Normal
+        };
+        Self {
+            id: cfg.id.clone(),
+            name: river_display_name(&cfg.id),
+            enabled: cfg.enabled,
+            longitude: cfg.longitude,
+            latitude: cfg.latitude,
+            flow_m3_s: cfg.flow_m3_s,
+            temperature_c: cfg.temperature_c,
+            salinity_psu: cfg.salinity_psu,
+            depth_layers: cfg.depth_layers,
+            source,
+        }
+    }
+}
+
+/// 既知の河川 ID → 日本語名。未知の ID は読みやすく整形して返す。
+fn river_display_name(id: &str) -> String {
+    let lower = id.to_ascii_lowercase();
+    for (key, name) in [
+        ("fuji", "富士川"),
+        ("abe", "安倍川"),
+        ("ooi", "大井川"),
+        ("kano", "狩野川"),
+        ("tenryu", "天竜川"),
+    ] {
+        if lower.contains(key) {
+            return name.to_owned();
+        }
+    }
+    id.trim_end_matches("_river").replace('_', " ")
+}
+
+/// 表示領域内の表層塩分サマリ（パネル診断用・表示専用）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SurfaceSalinityStats {
+    pub min_psu: f32,
+    pub mean_psu: f32,
+    pub max_psu: f32,
+    /// 塩分 33 PSU 未満の海域セルの割合 0..1（淡水の影響）。
+    pub fresh_fraction: f32,
+    pub water_cells: usize,
 }
 
 /// タイムライン表示用の情報。
@@ -663,6 +923,8 @@ pub struct UiActions {
     pub seek_fraction: Option<f32>,
     /// 計算済みの最新時点へ進む。
     pub seek_latest: bool,
+    /// 履歴の先頭時点へ進む。
+    pub seek_start: bool,
     /// NPZ モデルを初期状態へ戻す。
     pub bio_reset: bool,
     /// 現在のメインビューを PNG として保存する（スライド用）。
@@ -992,5 +1254,140 @@ mod tests {
         let style = view.terrain_style();
         assert_eq!(style.palette, BathymetryPalette::Thermal.index());
         assert_eq!(style.land, LandStyle::Hide.index());
+    }
+
+    #[test]
+    fn salinity_range_is_ordered_clamped_and_min_span() {
+        let mut view = state();
+        view.set_salinity_range(35.0, 31.0); // 逆順 → 入れ替え
+        assert!((view.salinity_min_psu - 31.0).abs() < 1.0e-6);
+        assert!((view.salinity_max_psu - 35.0).abs() < 1.0e-6);
+        view.set_salinity_range(-5.0, 99.0); // 範囲外 → クランプ
+        assert_eq!(view.salinity_min_psu, 0.0);
+        assert_eq!(view.salinity_max_psu, 40.0);
+        view.set_salinity_range(34.0, 34.0); // 退化 → 最小幅
+        assert!(view.salinity_max_psu - view.salinity_min_psu >= 0.2 - 1.0e-6);
+    }
+
+    #[test]
+    fn auto_salinity_range_pads_data_and_keeps_min_span() {
+        let mut view = state();
+        view.auto_salinity_range(33.8, 34.4);
+        assert!(view.salinity_min_psu <= 33.8);
+        assert!(view.salinity_max_psu >= 34.4);
+        assert!(view.salinity_max_psu - view.salinity_min_psu >= 0.5 - 1.0e-6);
+        let before = view.salinity_min_psu;
+        view.auto_salinity_range(f32::NAN, 34.0); // 無効値は無視
+        assert!((view.salinity_min_psu - before).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn salinity_preset_configures_plume_observation() {
+        let mut view = state();
+        view.apply_upwelling_preset(2.0, None); // 湧昇観察から切り替える
+        view.apply_salinity_preset();
+        assert_eq!(view.mode, ViewMode::Salinity);
+        assert_eq!(view.depth_band, (0.0, 200.0));
+        assert!((view.salinity_min_psu - 30.0).abs() < 1.0e-6);
+        assert!((view.salinity_max_psu - 34.5).abs() < 1.0e-6);
+        assert_eq!(view.salinity_gate_psu, 0.0);
+        assert_eq!(view.gate_mm_s, 0.0, "湧昇抽出は解除される");
+        assert!(!view.show_hotspots);
+        assert!(!view.section.enabled);
+        assert_eq!(view.panel_tab, PanelTab::Rivers);
+    }
+
+    #[test]
+    fn river_preset_crops_region_around_the_mouth() {
+        let mut view = state();
+        view.apply_river_preset(138.30, 34.77);
+        assert_eq!(view.mode, ViewMode::Salinity);
+        assert!((view.display_lon.0 - 138.12).abs() < 1.0e-9);
+        assert!((view.display_lon.1 - 138.48).abs() < 1.0e-9);
+        assert!((view.display_lat.0 - 34.62).abs() < 1.0e-9);
+        assert!((view.display_lat.1 - 34.92).abs() < 1.0e-9);
+        // 領域端の河口でも計算領域内にクランプされる。
+        view.apply_river_preset(137.5, 33.9);
+        assert!(view.display_lon.0 >= 137.5);
+        assert!(view.display_lat.0 >= 33.9);
+    }
+
+    #[test]
+    fn speed_preset_configures_surface_kuroshio_view() {
+        let mut view = state();
+        view.apply_speed_preset();
+        assert_eq!(view.mode, ViewMode::Speed);
+        assert_eq!(view.depth_band, (0.0, 200.0));
+        assert!((view.speed_reference_mps - 1.5).abs() < 1.0e-6);
+        assert_eq!(view.panel_tab, PanelTab::Observe);
+    }
+
+    #[test]
+    fn reset_display_restores_defaults_but_keeps_user_settings() {
+        let mut view = state();
+        view.set_fraction(0.5);
+        view.trail_points = 24;
+        view.apply_river_preset(138.30, 34.77);
+        view.set_salinity_range(31.0, 33.0);
+        view.bathymetry.enabled = true;
+        view.reset_display();
+        assert_eq!(view.mode, ViewMode::Neutral);
+        assert_eq!(view.depth_band, (0.0, 3750.0));
+        assert!(!view.region_active());
+        assert_eq!(view.panel_tab, PanelTab::Observe);
+        assert!(!view.bathymetry.enabled);
+        assert!((view.salinity_min_psu - 30.0).abs() < 1.0e-6);
+        assert!((view.flow_fraction - 0.5).abs() < 1.0e-6, "流線本数は独立したユーザー設定");
+        assert_eq!(view.trail_points, 24, "軌跡長は独立したユーザー設定");
+    }
+
+    #[test]
+    fn flow_options_carry_salinity_range() {
+        let mut view = state();
+        view.set_mode(ViewMode::Salinity);
+        view.set_salinity_range(31.0, 34.0);
+        view.salinity_gate_psu = 33.5;
+        let options = view.flow_options();
+        assert_eq!(options.color_mode, FlowColorMode::Salinity);
+        assert!((options.salinity_min_psu - 31.0).abs() < 1.0e-6);
+        assert!((options.salinity_max_psu - 34.0).abs() < 1.0e-6);
+        assert!((options.salinity_gate_psu - 33.5).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn river_info_maps_japanese_names_and_data_sources() {
+        let base = crate::config::RiverConfig {
+            id: "ooi_river".to_string(), longitude: 138.30, latitude: 34.77,
+            flow_m3_s: 70.0, temperature_c: 16.0, salinity_psu: 0.0,
+            spread_cells: 0, depth_layers: 2, time_series_file: None,
+            api_url: None, cache_file: None,
+            estuary_volume_m3: 1.0e6, enabled: true,
+        };
+        let info = RiverInfo::from_config(&base);
+        assert_eq!(info.name, "大井川");
+        assert_eq!(info.source, RiverSource::Normal);
+        assert!((info.flow_m3_s - 70.0).abs() < 1.0e-9);
+        let mut series = base.clone();
+        series.time_series_file = Some(std::path::PathBuf::from("data/rivers/ooi.csv"));
+        assert_eq!(RiverInfo::from_config(&series).source, RiverSource::TimeSeries);
+        let mut api = base.clone();
+        api.api_url = Some("https://example.com/api".to_string());
+        assert_eq!(RiverInfo::from_config(&api).source, RiverSource::Api);
+        let mut unknown = base.clone();
+        unknown.id = "tenryu_river".to_string();
+        assert_eq!(RiverInfo::from_config(&unknown).name, "天竜川");
+        let mut custom = base;
+        custom.id = "test_channel".to_string();
+        assert_eq!(RiverInfo::from_config(&custom).name, "test channel");
+    }
+
+    #[test]
+    fn panel_tab_labels_are_distinct() {
+        let labels: Vec<&str> = PanelTab::ALL.iter().map(|t| t.label()).collect();
+        for (i, a) in labels.iter().enumerate() {
+            for b in labels.iter().skip(i + 1) {
+                assert_ne!(a, b);
+            }
+        }
     }
 }

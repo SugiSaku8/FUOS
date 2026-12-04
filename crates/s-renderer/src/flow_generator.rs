@@ -2,8 +2,8 @@ use crate::{
     coordinate::GeoConverter,
     flow::FlowVertex,
     flow_display::{
-        origin_depth_color, plankton_color, speed_color, temperature_anomaly_color, vertical_color,
-        FlowColorMode, FlowDisplayOptions, GeoRegion,
+        origin_depth_color, plankton_color, salinity_color, speed_color, temperature_anomaly_color,
+        vertical_color, FlowColorMode, FlowDisplayOptions, GeoRegion,
     },
 };
 
@@ -262,6 +262,8 @@ struct TrailPoint {
     origin_depth_m: f32,
     /// その地点の植物プランクトン濃度 [mmol/m³]（NPZ モデル由来）。
     plankton_mmol: f32,
+    /// その地点の塩分濃度 [PSU]（河川流入の淡水プルーム観察用）。
+    salinity_psu: f32,
 }
 
 /// 1つの流速粒子と、その軌跡を保持する。
@@ -303,6 +305,9 @@ pub struct FlowParticleSystem {
     /// 植物プランクトン場 [z][y][x]（mmol/m³）。粒子色分け用。
     /// 表示専用の NPZ モデルから毎フレーム供給される。
     plankton: Option<Vec<f32>>,
+    /// 塩分場 [z][y][x]（PSU）。粒子色分け用。
+    /// 表示専用の OceanField から毎フレーム供給される。
+    salinity: Option<Vec<f32>>,
 }
 
 impl FlowParticleSystem {
@@ -339,6 +344,7 @@ impl FlowParticleSystem {
             region: GeoRegion::full(),
             options: FlowDisplayOptions::default(),
             plankton: None,
+            salinity: None,
         }
     }
 
@@ -475,6 +481,13 @@ impl FlowParticleSystem {
         self.plankton = Some(field.to_vec());
     }
 
+    /// 塩分場 [z][y][x]（PSU）を設定する。
+    /// 粒子は移動時にこの場を最近傍サンプリングして軌跡点に保存し、
+    /// 塩分モードで色分けする。表示専用（物理は不変）。
+    pub fn set_salinity(&mut self, field: &[f32]) {
+        self.salinity = Some(field.to_vec());
+    }
+
     /// 軌跡の長さをライブ変更する。長い軌跡は先頭から切り詰める。
     pub fn set_max_trail_points(&mut self, max_trail_points: usize) {
         self.max_trail_points = max_trail_points.max(2);
@@ -590,6 +603,21 @@ impl FlowParticleSystem {
                 }
                 _ => 0.0,
             };
+            // 塩分場の最近傍サンプル（表示専用・OceanField由来）。
+            let salinity_psu = match &self.salinity {
+                Some(field) if !field.is_empty() => {
+                    let ix = nearest_axis_index(coordinates.longitude(), particle.longitude);
+                    let iy = nearest_axis_index(coordinates.latitude(), particle.latitude);
+                    let iz = coordinates.depth().iter().enumerate()
+                        .min_by(|(_, a), (_, b)| (**a - particle.depth).abs().total_cmp(&(**b - particle.depth).abs()))
+                        .map(|(i, _)| i).unwrap_or(0);
+                    let nx = coordinates.width();
+                    let ny = coordinates.height();
+                    let idx = iz.saturating_mul(nx * ny).saturating_add(iy.saturating_mul(nx)).saturating_add(ix);
+                    field.get(idx).copied().filter(|value| value.is_finite()).unwrap_or(34.0)
+                }
+                _ => 34.0,
+            };
             let disappear_threshold = if disappear_speed_mps.is_finite() {
                 disappear_speed_mps.max(0.0) as f64
             } else { 0.005 };
@@ -680,6 +708,7 @@ impl FlowParticleSystem {
                     temp_anomaly,
                     origin_depth_m: particle.origin_depth,
                     plankton_mmol,
+                    salinity_psu,
                 });
             }
             if particle.trail.len() >= self.max_trail_points {
@@ -695,6 +724,7 @@ impl FlowParticleSystem {
                 temp_anomaly,
                 origin_depth_m: particle.origin_depth,
                 plankton_mmol,
+                salinity_psu,
             });
 
             particle.longitude = next_longitude;
@@ -730,6 +760,8 @@ impl FlowParticleSystem {
                     || !options.passes_geo(b.longitude, b.latitude, b.depth_m, b.w_mps)
                     || !options.passes_plankton(a.plankton_mmol)
                     || !options.passes_plankton(b.plankton_mmol)
+                    || !options.passes_salinity(a.salinity_psu)
+                    || !options.passes_salinity(b.salinity_psu)
                 {
                     continue;
                 }
@@ -754,6 +786,7 @@ impl FlowParticleSystem {
             };
             if !options.passes_geo(last.longitude, last.latitude, last.depth_m, last.w_mps)
                 || !options.passes_plankton(last.plankton_mmol)
+                || !options.passes_salinity(last.salinity_psu)
             {
                 continue;
             }
@@ -816,6 +849,13 @@ impl FlowParticleSystem {
             }
             FlowColorMode::Plankton => {
                 plankton_color(point.plankton_mmol, self.options.plankton_reference_mmol)
+            }
+            FlowColorMode::Salinity => {
+                salinity_color(
+                    point.salinity_psu,
+                    self.options.salinity_min_psu,
+                    self.options.salinity_max_psu,
+                )
             }
         }
     }

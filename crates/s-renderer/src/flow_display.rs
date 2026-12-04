@@ -66,6 +66,10 @@ pub enum FlowColorMode {
     /// 表層プランクトン（植物プランクトン P）の濃度。
     /// 低い=暗青緑 → 高い=黄緑。湧昇域のブルームと表層流の対応を見る。
     Plankton,
+    /// 塩分濃度 (PSU)。
+    /// 低い=青 → 中間=白 → 高い=赤。色範囲（min/max）を実海水の塩分に
+    /// 合わせて狭めることで、河川流入による淡水プルームの拡散を観察する。
+    Salinity,
 }
 
 /// 流線表示のスタイル設定。すべて表示専用。
@@ -90,6 +94,14 @@ pub struct FlowDisplayOptions {
     pub plankton_reference_mmol: f32,
     /// プランクトン抽出しきい値 [mmol/m³]。この濃度以上の線分だけ描く。0 でオフ。
     pub plankton_gate_mmol: f32,
+    /// 塩分カラー範囲の下限 [PSU]（淡水側=青）。
+    /// 実海水（約34 PSU）との差が小さい淡水プルームでも、範囲を狭めて
+    /// コントラストを集中させれば色変化としてはっきり見える。表示専用。
+    pub salinity_min_psu: f32,
+    /// 塩分カラー範囲の上限 [PSU]（海水側=赤）。
+    pub salinity_max_psu: f32,
+    /// 塩分抽出しきい値 [PSU]。この濃度以下の線分だけ描く（淡水プルーム観察用）。0 でオフ。
+    pub salinity_gate_psu: f32,
     /// 表示領域（この経度帯・緯度帯の流線だけ描く）。既定は全世界。
     pub region: GeoRegion,
 }
@@ -107,6 +119,9 @@ impl Default for FlowDisplayOptions {
             origin_reference_depth_m: 4000.0,
             plankton_reference_mmol: 1.0,
             plankton_gate_mmol: 0.0,
+            salinity_min_psu: 30.0,
+            salinity_max_psu: 34.5,
+            salinity_gate_psu: 0.0,
             region: GeoRegion::full(),
         }
     }
@@ -143,6 +158,13 @@ impl FlowDisplayOptions {
     pub fn passes_plankton(&self, p_mmol: f32) -> bool {
         let gate = self.plankton_gate_mmol.max(0.0);
         gate <= 0.0 || (p_mmol.is_finite() && p_mmol >= gate)
+    }
+
+    /// 塩分抽出（淡水プルームのみ表示）を通過するか。
+    /// しきい値 0 で常に true（抽出オフ）。
+    pub fn passes_salinity(&self, s_psu: f32) -> bool {
+        let gate = self.salinity_gate_psu.max(0.0);
+        gate <= 0.0 || (s_psu.is_finite() && s_psu <= gate)
     }
 }
 
@@ -214,6 +236,27 @@ pub fn plankton_color(p_mmol: f32, reference_mmol: f32) -> [f32; 3] {
         }
     }
     STOPS[STOPS.len() - 1].1
+}
+
+/// 塩分カラー（淡水=青 → 混合=白 → 海水=赤）。
+///
+/// `min_psu`..`max_psu` の範囲で色を割り当てる。外洋の塩分（約34 PSU）と
+/// 河川淡水（約0 PSU）の差は、プルームが希釈されると 30–34 PSU 程度の
+/// 小さな差になるため、範囲を狭めてコントラストを集中させることが重要。
+/// 範囲が逆転・退化している場合も安全に正規化する（表示専用）。
+pub fn salinity_color(s_psu: f32, min_psu: f32, max_psu: f32) -> [f32; 3] {
+    let lo = min_psu.min(max_psu);
+    let hi = min_psu.max(max_psu);
+    let span = (hi - lo).max(0.05);
+    let t = ((s_psu - lo) / span).clamp(0.0, 1.0);
+    const FRESH: [f32; 3] = [0.10, 0.45, 1.00];
+    const MIXED: [f32; 3] = [0.96, 0.97, 0.98];
+    const SALTY: [f32; 3] = [0.92, 0.22, 0.12];
+    if t <= 0.5 {
+        lerp3(FRESH, MIXED, t * 2.0)
+    } else {
+        lerp3(MIXED, SALTY, (t - 0.5) * 2.0)
+    }
 }
 
 fn thermal_ramp(t: f32) -> [f32; 3] {
@@ -341,6 +384,34 @@ mod tests {
         assert_eq!(plankton_color(9.0, 1.0), high, "clamped at reference");
         let mid = plankton_color(0.5, 1.0);
         assert!(mid[1] > low[1] && mid[1] < high[1], "monotonic green channel");
+    }
+
+    #[test]
+    fn salinity_ramp_runs_blue_through_white_to_red() {
+        let fresh = salinity_color(30.0, 30.0, 34.5);
+        let mixed = salinity_color(32.25, 30.0, 34.5);
+        let salty = salinity_color(34.5, 30.0, 34.5);
+        assert!(fresh[2] > fresh[0], "freshwater must be blue");
+        assert!(salty[0] > salty[2], "seawater must be red");
+        assert!(mixed[0] > 0.9 && mixed[1] > 0.9 && mixed[2] > 0.9, "midpoint is near white");
+        assert_eq!(salinity_color(0.0, 30.0, 34.5), fresh, "clamped below range");
+        assert_eq!(salinity_color(99.0, 30.0, 34.5), salty, "clamped above range");
+        // 範囲が逆転しても安全に正規化される。
+        assert_eq!(salinity_color(31.0, 34.5, 30.0), salinity_color(31.0, 30.0, 34.5));
+        // 退化範囲（min==max）でもパニックしない。
+        let degenerate = salinity_color(34.0, 34.0, 34.0);
+        assert!(degenerate.iter().all(|c| c.is_finite()));
+    }
+
+    #[test]
+    fn salinity_gate_extracts_freshwater_only() {
+        let options = FlowDisplayOptions { salinity_gate_psu: 33.0, ..Default::default() };
+        assert!(options.passes_salinity(31.5));
+        assert!(!options.passes_salinity(34.2), "salty water hidden");
+        assert!(!options.passes_salinity(f32::NAN));
+        let off = FlowDisplayOptions::default();
+        assert!(off.passes_salinity(34.5), "gate 0 disables extraction");
+        assert!((off.salinity_max_psu - off.salinity_min_psu) > 0.0, "default range is non-degenerate");
     }
 
     #[test]
