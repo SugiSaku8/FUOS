@@ -320,7 +320,7 @@ impl Renderer {
         V: bytemuck::Pod,
     {
         self.render_with_overlays(
-            terrain, ocean, contours, flow, particle_dots, None, section, None, None, velocity,
+            terrain, ocean, contours, flow, particle_dots, None, section, None, None, None, velocity,
         )
     }
 
@@ -328,8 +328,10 @@ impl Renderer {
     ///
     /// - `section_fill`: 断面の半透明 TriangleList カーテン（wなどの面内分布）。
     /// - `upwelling`: 湧昇中心の鉛直マーカー（流線と同じ LineList）。
-    /// - `river_markers`: 河川流入位置を示すマーカー（LineList）。
+    /// - `river_markers`: 河口ビーコンと河道岸線（LineList）。
+    /// - `river_fill`: 陸地に描く実河道の半透明リボン（TriangleList）。
     /// どれも表示専用で、ソルバー・データには影響しない。
+    #[allow(clippy::too_many_arguments)]
     pub fn render_with_overlays<V>(
         &mut self,
         terrain: &GpuMesh<V>,
@@ -341,6 +343,7 @@ impl Renderer {
         section: Option<&GpuFlowMesh>,
         upwelling: Option<&GpuFlowMesh>,
         river_markers: Option<&GpuFlowMesh>,
+        river_fill: Option<&GpuFlowMesh>,
         velocity: Option<&GpuVelocityMesh>,
     ) -> Result<()>
     where
@@ -362,7 +365,7 @@ impl Renderer {
 
         self.encode_scene(
             &mut encoder, &view, terrain, ocean, contours, flow, particle_dots,
-            section_fill, section, upwelling, river_markers, velocity,
+            section_fill, section, upwelling, river_markers, river_fill, velocity,
         );
 
         self.context.queue().submit(Some(encoder.finish()));
@@ -388,6 +391,7 @@ impl Renderer {
         section: Option<&GpuFlowMesh>,
         upwelling: Option<&GpuFlowMesh>,
         river_markers: Option<&GpuFlowMesh>,
+        river_fill: Option<&GpuFlowMesh>,
         velocity: Option<&GpuVelocityMesh>,
     ) -> Result<(u32, u32, Vec<u8>)>
     where
@@ -419,7 +423,7 @@ impl Renderer {
 
         self.encode_scene(
             &mut encoder, &view, terrain, ocean, contours, flow, particle_dots,
-            section_fill, section, upwelling, river_markers, velocity,
+            section_fill, section, upwelling, river_markers, river_fill, velocity,
         );
 
         let unpadded_bytes_per_row = width * 4;
@@ -504,6 +508,7 @@ impl Renderer {
         section: Option<&GpuFlowMesh>,
         upwelling: Option<&GpuFlowMesh>,
         river_markers: Option<&GpuFlowMesh>,
+        river_fill: Option<&GpuFlowMesh>,
         velocity: Option<&GpuVelocityMesh>,
     ) where
         V: bytemuck::Pod,
@@ -751,7 +756,42 @@ impl Renderer {
         }
 
         // --------------------------------------------------
-        // River Markers Pass（河川流入位置のマーカー）
+        // River Channel Fill Pass（陸地に描く実河道の半透明リボン）
+        // --------------------------------------------------
+        if let Some(river_fill) = river_fill {
+            if river_fill.vertex_count() > 0 {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("river_channel_fill_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: self.depth.view(),
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+
+                pass.set_pipeline(&self.section_fill_pipeline);
+                pass.set_bind_group(0, &self.camera_buffer.bind_group, &[]);
+                pass.set_vertex_buffer(0, river_fill.vertex_buffer().slice(..));
+                pass.draw(0..river_fill.vertex_count(), 0..1);
+            }
+        }
+
+        // --------------------------------------------------
+        // River Markers Pass（河口ビーコンと河道岸線）
         // --------------------------------------------------
         if let Some(river_markers) = river_markers {
             if river_markers.vertex_count() > 0 {

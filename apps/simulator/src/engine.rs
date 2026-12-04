@@ -924,7 +924,7 @@ mod tests {
             flow_m3_s: 50.0, temperature_c: 15.0, salinity_psu: 0.0,
             spread_cells: 0, depth_layers: 2, time_series_file: None,
             api_url: None, cache_file: None,
-            estuary_volume_m3: 1.0e6, enabled: false,
+            estuary_volume_m3: 1.0e6, enabled: false, osm_name: None,
         }];
         let out = prepare_rivers(&rivers, &dummy_field(), &dummy_depths(), &dummy_seabed());
         assert!(out.is_empty(), "disabled river must be skipped");
@@ -937,7 +937,7 @@ mod tests {
             flow_m3_s: 50.0, temperature_c: 15.0, salinity_psu: 0.0,
             spread_cells: 0, depth_layers: 2, time_series_file: None,
             api_url: None, cache_file: None,
-            estuary_volume_m3: 1.0e6, enabled: true,
+            estuary_volume_m3: 1.0e6, enabled: true, osm_name: None,
         }];
         let field = dummy_field();
         let depths = dummy_depths();
@@ -987,7 +987,7 @@ mod tests {
             flow_m3_s: 50.0, temperature_c: 15.0, salinity_psu: 0.0,
             spread_cells: 0, depth_layers: 2, time_series_file: None,
             api_url: None, cache_file: None,
-            estuary_volume_m3: 1.0e6, enabled: true,
+            estuary_volume_m3: 1.0e6, enabled: true, osm_name: None,
         }];
         let out = prepare_rivers(&rivers, &field, &dummy_depths(), &dummy_seabed());
         assert_eq!(out.len(), 1);

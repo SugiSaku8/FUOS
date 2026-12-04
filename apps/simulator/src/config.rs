@@ -277,9 +277,17 @@ pub struct RenderConfig {
     pub particle_disappear_speed_mps: f32,
     pub seed_stride_x: usize,
     pub seed_stride_y: usize,
+    /// 陸地に描く実河道データ（OSM 中心線・表示専用）のファイル。
+    /// `cargo run -p simulator -- get --river-channels` で取得・保存される。
+    /// null を指定すると河道描画を無効化（河口ビーコンのみ）。
+    #[serde(default = "default_river_channels_file")]
+    pub river_channels_file: Option<PathBuf>,
 }
 fn default_flow_line_count() -> usize { 9676 }
 fn default_particle_disappear_speed() -> f32 { 0.02 }
+fn default_river_channels_file() -> Option<PathBuf> {
+    Some(PathBuf::from("data/rivers/osm_channels.json"))
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct OutputConfig {
@@ -356,6 +364,10 @@ pub struct RiverConfig {
     /// 有効/無効。
     #[serde(default = "default_river_enabled")]
     pub enabled: bool,
+    /// OSM での河川名（実河道データの取得・照合に使用・表示専用）。
+    /// 未設定なら id から既知の日本語名（大井川・富士川など）を推定する。
+    #[serde(default)]
+    pub osm_name: Option<String>,
 }
 
 fn default_river_flow() -> f64 { 50.0 }

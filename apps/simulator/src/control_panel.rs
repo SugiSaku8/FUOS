@@ -1153,7 +1153,12 @@ fn rivers_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
         ).clicked() {
             view.apply_salinity_preset();
         }
-        ui.label(egui::RichText::new("河川から入った淡水は塩分を下げるので、塩分モードで青いプルームとして見えます。陸地では赤いビーコン（河口）と青い河川ラインが目印です（スタイライズ表示）。").small().color(DIM));
+        ui.label(egui::RichText::new("河川から入った淡水は塩分を下げるので、塩分モードで青いプルームとして見えます。陸地には実河道（OSM の蛇行・分流）が青い帯で描かれ、赤いビーコンが河口を示します。").small().color(DIM));
+        ui.checkbox(&mut view.show_river_channels, "陸地に実河道を描く（OSM 中心線・表示のみ）")
+            .on_hover_text("OpenStreetMap の河道中心線を地形に沿って幅付きの帯で描きます。オフにすると河口ビーコンのみ。ソルバー・データは不変。");
+        if stats.rivers.iter().all(|river| river.channel.is_none()) {
+            ui.label(egui::RichText::new("実河道データが未取得です。`cargo run -p simulator -- get --river-channels` で取得すると陸地に実際の蛇行が描かれます（未取得時は河口ビーコンのみ）。").small().color(ORANGE));
+        }
         if view.mode != ViewMode::Salinity {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(format!("現在のモードは「{}」。プルームを見るには塩分モードへ。", view.mode.label())).small().color(ORANGE));
@@ -1263,9 +1268,18 @@ fn river_card(ui: &mut egui::Ui, view: &mut ViewState, river: &RiverInfo) {
                 river.flow_m3_s, river.temperature_c, river.salinity_psu
             )).monospace().size(12.5).color(TEXT));
             ui.label(egui::RichText::new(format!(
-                "河口 {:.2}°E {:.2}°N ・ 注入 {} 層",
+                "河口 {:.4}°E {:.4}°N ・ 注入 {} 層",
                 river.longitude, river.latitude, river.depth_layers
             )).small().monospace().color(DIM));
+            if let Some(channel) = &river.channel {
+                ui.label(egui::RichText::new(format!(
+                    "実河道（OSM）: 本流 {:.1} km ・ 中心線 {} 本 / {} 点 ・ 幅 ~{:.0} m",
+                    channel.length_km, channel.paths, channel.points, channel.width_m
+                )).small().monospace().color(BLUE))
+                    .on_hover_text("OpenStreetMap の河道中心線（蛇行・分流を含む実データ）。幅は表示用の近似で、上流へ細くなります。© OpenStreetMap contributors (ODbL)");
+            } else {
+                ui.label(egui::RichText::new("実河道データなし（get --river-channels で取得）").small().color(DIM));
+            }
             ui.horizontal(|ui| {
                 let focus = egui::Button::new("この河口を観察（ズーム＋塩分モード）");
                 if ui.add_enabled(river.enabled, focus).on_hover_text(

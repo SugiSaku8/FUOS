@@ -5,6 +5,7 @@ mod diagnostics;
 mod pipeline;
 mod netcdf_pipeline;
 mod observation_pipeline;
+mod river_channel;
 mod river_series;
 mod engine;
 mod generator_cli;
@@ -37,8 +38,9 @@ fn main() -> Result<()> {
             let rest = &args[1..];
             let want_hycom = rest.iter().any(|arg| arg == "--hycom");
             let want_chlorophyll = rest.iter().any(|arg| arg == "--chlorophyll");
-            if !want_hycom && !want_chlorophyll {
-                anyhow::bail!("get では --hycom または --chlorophyll を指定してください。例: cargo run -p simulator -- get --hycom --chlorophyll");
+            let want_river_channels = rest.iter().any(|arg| arg == "--river-channels");
+            if !want_hycom && !want_chlorophyll && !want_river_channels {
+                anyhow::bail!("get では --hycom / --chlorophyll / --river-channels を指定してください。例: cargo run -p simulator -- get --hycom --chlorophyll --river-channels");
             }
             let config_arg = rest.iter().find(|arg| !arg.starts_with('-')).map(String::as_str).unwrap_or(DEFAULT_CONFIG);
             let force = rest.iter().any(|arg| arg == "--force");
@@ -47,6 +49,10 @@ fn main() -> Result<()> {
             }
             if want_chlorophyll {
                 get_chlorophyll(config_arg, force)?;
+            }
+            if want_river_channels {
+                let offline = rest.iter().any(|arg| arg == "--offline");
+                get_river_channels(config_arg, force, offline)?;
             }
             return Ok(());
         }
@@ -114,6 +120,15 @@ fn get_chlorophyll(config_arg: &str, force: bool) -> Result<()> {
         .map(|chl| config.resolve(config.chlorophyll_output_path(chl)).display().to_string())
         .unwrap_or_else(|| "input.observations.chlorophyll 設定がありません".to_string()));
     observation_pipeline::download_chlorophyll(&config, force)
+}
+
+/// 実河道データ（OSM 中心線）の取得（表示専用・Overpass API）。
+fn get_river_channels(config_arg: &str, force: bool, offline: bool) -> Result<()> {
+    let config = Config::load(config_arg)
+        .with_context(|| format!("設定ファイルを読み込めません: {config_arg}"))?;
+    println!("=== 実河道自動取得（OpenStreetMap・Overpass API） ===");
+    println!("保存先: {}", river_channel::channels_path(&config).display());
+    river_channel::fetch_and_save(&config, force, offline)
 }
 
 /// In --all, if terrain is present but the configured ocean data is missing, fetch HYCOM.
@@ -211,6 +226,6 @@ fn confirm(question: &str) -> Result<bool> {
     }
 }
 
-const HELP_TEXT: &str = "Suruga Ocean Simulator\n\nUsage:\n  cargo run -p simulator -- get --hycom [--chlorophyll] [config.json] [--force]\n  cargo run -p simulator -- generate [config.json]\n  cargo run -p simulator -- diagnose [config.json] [--json report.json]\n  cargo run -p simulator -- simulate [config.json] [--fresh|--resume] [--cpu|--metal]\n  cargo run -p simulator -- --simulation [config.json] [--fresh|--resume] [--cpu|--metal]\n  cargo run -p simulator -- --all [config.json]\n  cargo run -p simulator -- --y [config.json]\n\nCommands:\n  get --hycom        Download the HYCOM subset for input.netcdf.region\n  get --chlorophyll  Download satellite chlorophyll for input.observations.chlorophyll\n  generate           Prepare NetCDF inputs and generate input.sof\n  diagnose           Validate inputs and write diagnostics.json\n  simulate           Run only from an existing input.sof\n  --all              Run get-if-needed, generate, diagnose, and simulation\n  --y                Ask once; Y runs the full pipeline, N runs simulation only\n\nOptions:\n  --force       Re-download HYCOM/chlorophyll even if the target file exists\n  --fresh       Ignore checkpoints and start from SOF initial state\n  --resume      Resume from the latest valid checkpoint\n  --cpu         Use the CPU reference solver\n  --metal       Use Apple Metal compute";
+const HELP_TEXT: &str = "Suruga Ocean Simulator\n\nUsage:\n  cargo run -p simulator -- get --hycom [--chlorophyll] [--river-channels] [config.json] [--force]\n  cargo run -p simulator -- generate [config.json]\n  cargo run -p simulator -- diagnose [config.json] [--json report.json]\n  cargo run -p simulator -- simulate [config.json] [--fresh|--resume] [--cpu|--metal]\n  cargo run -p simulator -- --simulation [config.json] [--fresh|--resume] [--cpu|--metal]\n  cargo run -p simulator -- --all [config.json]\n  cargo run -p simulator -- --y [config.json]\n\nCommands:\n  get --hycom          Download the HYCOM subset for input.netcdf.region\n  get --chlorophyll    Download satellite chlorophyll for input.observations.chlorophyll\n  get --river-channels Download real river channel centerlines (OSM) for the land overlay\n  generate             Prepare NetCDF inputs and generate input.sof\n  diagnose             Validate inputs and write diagnostics.json\n  simulate             Run only from an existing input.sof\n  --all                Run get-if-needed, generate, diagnose, and simulation\n  --y                  Ask once; Y runs the full pipeline, N runs simulation only\n\nOptions:\n  --force       Re-download HYCOM/chlorophyll/river channels even if the target file exists\n  --offline     Reprocess river channels from the cached raw Overpass response (target/)\n  --fresh       Ignore checkpoints and start from SOF initial state\n  --resume      Resume from the latest valid checkpoint\n  --cpu         Use the CPU reference solver\n  --metal       Use Apple Metal compute";
 
 fn print_help() { println!("{HELP_TEXT}"); }

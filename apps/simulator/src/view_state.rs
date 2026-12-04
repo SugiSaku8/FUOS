@@ -309,6 +309,8 @@ pub struct ViewState {
     pub salinity_max_psu: f32,
     /// 塩分抽出しきい値 [PSU]。この濃度以下の線分だけ描く（淡水プルーム観察用）。0 でオフ。
     pub salinity_gate_psu: f32,
+    /// 陸地に実河道（OSM 中心線）を描く。オフなら河口ビーコンのみ。
+    pub show_river_channels: bool,
 }
 
 impl ViewState {
@@ -366,6 +368,7 @@ impl ViewState {
             salinity_min_psu: 30.0,
             salinity_max_psu: 34.5,
             salinity_gate_psu: 0.0,
+            show_river_channels: true,
         }
     }
 
@@ -837,6 +840,19 @@ impl RiverSource {
     }
 }
 
+/// 河川の実河道データ（OSM 中心線・表示専用）の概要。
+#[derive(Clone, Debug)]
+pub struct RiverChannelInfo {
+    /// 本流の概算延長 [km]。
+    pub length_km: f32,
+    /// 中心線の点数（全流路）。
+    pub points: usize,
+    /// 中心線の本数（1=本流のみ、2以上=分流・側流路あり）。
+    pub paths: usize,
+    /// 河口付近の代表河道幅 [m]。
+    pub width_m: f32,
+}
+
 /// 河川流入の設定情報（パネル表示用・読み取り専用）。
 #[derive(Clone, Debug)]
 pub struct RiverInfo {
@@ -851,6 +867,8 @@ pub struct RiverInfo {
     pub salinity_psu: f64,
     pub depth_layers: usize,
     pub source: RiverSource,
+    /// 実河道データ（OSM）の概要。未取得・未照合なら None。
+    pub channel: Option<RiverChannelInfo>,
 }
 
 impl RiverInfo {
@@ -873,6 +891,7 @@ impl RiverInfo {
             salinity_psu: cfg.salinity_psu,
             depth_layers: cfg.depth_layers,
             source,
+            channel: None,
         }
     }
 }
@@ -1361,11 +1380,12 @@ mod tests {
             flow_m3_s: 70.0, temperature_c: 16.0, salinity_psu: 0.0,
             spread_cells: 0, depth_layers: 2, time_series_file: None,
             api_url: None, cache_file: None,
-            estuary_volume_m3: 1.0e6, enabled: true,
+            estuary_volume_m3: 1.0e6, enabled: true, osm_name: None,
         };
         let info = RiverInfo::from_config(&base);
         assert_eq!(info.name, "大井川");
         assert_eq!(info.source, RiverSource::Normal);
+        assert!(info.channel.is_none(), "実河道情報は描画側が照合するまで None");
         assert!((info.flow_m3_s - 70.0).abs() < 1.0e-9);
         let mut series = base.clone();
         series.time_series_file = Some(std::path::PathBuf::from("data/rivers/ooi.csv"));
@@ -1389,5 +1409,17 @@ mod tests {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    #[test]
+    fn river_channels_default_on_and_toggleable() {
+        let mut view = state();
+        assert!(view.show_river_channels, "実河道描画は既定でオン");
+        view.show_river_channels = false;
+        let revision = view.particles_revision;
+        assert_eq!(view.particles_revision, revision, "河道表示は粒子を再構築しない");
+        // リセットはユーザーの河道表示設定を保持する。
+        view.reset_display();
+        assert!(!view.show_river_channels);
     }
 }

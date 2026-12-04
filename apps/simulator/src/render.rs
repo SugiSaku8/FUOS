@@ -27,10 +27,11 @@ use crate::{
     config::Config,
     dataset::TerrainData,
     engine::SimulationEngine,
+    river_channel::{self, RiverChannelFile},
     time_finder::TimeFinder,
     view_state::{
-        ChlObservationInfo, PanelStats, PlanktonSource, Playback, RiverInfo, SurfaceSalinityStats,
-        TimelineInfo, ViewMode, ViewState,
+        ChlObservationInfo, PanelStats, PlanktonSource, Playback, RiverChannelInfo, RiverInfo,
+        SurfaceSalinityStats, TimelineInfo, ViewMode, ViewState,
     },
 };
 
@@ -241,6 +242,20 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     stats.chl = chl_info;
     // 河川流入の設定情報（パネルの「河川」タブに表示・読み取り専用）。
     stats.rivers = config.simulation.rivers.iter().map(RiverInfo::from_config).collect();
+    // 陸地に描く実河道（OSM 中心線・表示専用）。未取得ならビーコンのみ。
+    let river_channels = load_river_channels(&config);
+    if let Some(file) = &river_channels {
+        for info in &mut stats.rivers {
+            if let Some(channel) = file.rivers.iter().find(|c| c.id == info.id) {
+                info.channel = Some(RiverChannelInfo {
+                    length_km: channel.length_km() as f32,
+                    points: channel.point_count(),
+                    paths: channel.paths.len(),
+                    width_m: channel.width_m as f32,
+                });
+            }
+        }
+    }
     let mut last_plankton_source = view.plankton_source;
 
     let mut history: VecDeque<(u64, f64, s_field::OceanField)> = VecDeque::new();
@@ -282,15 +297,19 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     println!("Bathymetry contours: {} vertices", contour_vertices.len());
 
     let converter = GeoConverter::new(bounds, config.grid.world_scale);
-    let gpu_river_markers = create_river_markers(
+    let river_meshes = create_river_meshes(
         renderer.device(),
         &config.simulation.rivers,
+        river_channels.as_ref(),
         &converter,
         &seafloor,
         config.grid.terrain_vertical_scale,
     );
-    if let Some(ref markers) = gpu_river_markers {
+    if let Some(ref markers) = river_meshes.markers_with_channels {
         println!("River markers: {} vertices", markers.vertex_count());
+    }
+    if let Some(ref fill) = river_meshes.channel_fill {
+        println!("River channel ribbons: {} vertices", fill.vertex_count());
     }
     let all_seeds = generate_seeds(
         &coordinates,
@@ -801,12 +820,25 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 let flow_arg = if terrain_only { None } else { Some(&gpu_flow) };
                 let dots_arg = if terrain_only { None } else { Some(&gpu_particle_dots) };
 
+                // 河川表示（実河道オン/オフはパネルの「河川」タブで切替）。
+                let (river_lines_arg, river_fill_arg) = if view.show_river_channels {
+                    (
+                        river_meshes.markers_with_channels.as_ref(),
+                        river_meshes.channel_fill.as_ref(),
+                    )
+                } else {
+                    (
+                        river_meshes.beacons_only.as_ref().or(river_meshes.markers_with_channels.as_ref()),
+                        None,
+                    )
+                };
+
                 // PNG 保存（スライド用）。オフスクリーンへ同一シーンを描いて読み戻す。
                 if pending_capture {
                     pending_capture = false;
                     match renderer.capture_rgba(
                         &gpu_terrain, ocean, contours, flow_arg, dots_arg,
-                        section_fill_arg, section_arg, hotspot_arg, gpu_river_markers.as_ref(), None,
+                        section_fill_arg, section_arg, hotspot_arg, river_lines_arg, river_fill_arg, None,
                     ) {
                         Ok((w, h, rgba)) => match save_capture_png(&config, displayed_step, w, h, &rgba) {
                             Ok(path) => println!("PNG 保存: {} ({}×{})", path.display(), w, h),
@@ -825,7 +857,8 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     section_fill_arg,
                     section_arg,
                     hotspot_arg,
-                    gpu_river_markers.as_ref(),
+                    river_lines_arg,
+                    river_fill_arg,
                     None,
                 ) {
                     eprintln!("Render error: {error:#}");
@@ -1156,41 +1189,115 @@ fn nearest_index(values: &[f32], value: f32) -> usize {
         .unwrap_or(0)
 }
 
-/// 河川流入マーカー（表示専用の目印）。
+/// 実河道データ（OSM 中心線）を読み込む（表示専用）。
 ///
-/// 有効な河口ごとに:
-/// - 赤い垂直ビーコン（地表から立ち上がる線＋頂部の十字）で位置を遠くから示す
-/// - 青い河川ラインを河口から陸地側（最も標高が上がる方向）へ数ステップ描く
-/// 青いラインは地形標高に沿ったスタイライズ表示の目印であり、実際の
-/// 河道形状・流向を再現するものではない。ソルバー・入力データは不変。
-fn create_river_markers(
+/// 設定 `render.river_channels_file`（既定 data/rivers/osm_channels.json）。
+/// 未取得・破損時は警告を出して河口ビーコンのみの表示にフォールバックする。
+fn load_river_channels(config: &Config) -> Option<RiverChannelFile> {
+    let Some(path) = &config.render.river_channels_file else {
+        println!("[河川] 河道描画は設定で無効です（render.river_channels_file=null）。河口ビーコンのみ表示します。");
+        return None;
+    };
+    let path = config.resolve(path);
+    match river_channel::load(&path) {
+        Ok(file) => {
+            println!(
+                "[河川] 実河道（OSM）を読み込みました: {} 河川 / {}（{}）",
+                file.rivers.len(), path.display(), file.source,
+            );
+            Some(file)
+        }
+        Err(error) => {
+            eprintln!("警告: 実河道データを読み込めません {}: {error:#}", path.display());
+            eprintln!("      `cargo run -p simulator -- get --river-channels` で取得できます。河口ビーコンのみ表示します。");
+            None
+        }
+    }
+}
+
+/// 河川オーバーレイの GPU メッシュ（表示専用）。
+struct RiverMeshes {
+    /// 河口ビーコン＋（実河道データがあれば）河道岸線。
+    markers_with_channels: Option<GpuFlowMesh>,
+    /// ビーコンのみ（河道表示オフ用）。河道データが無ければ None。
+    beacons_only: Option<GpuFlowMesh>,
+    /// 実河道の半透明リボン（TriangleList）。
+    channel_fill: Option<GpuFlowMesh>,
+}
+
+/// 河川オーバーレイを構築する（表示専用・ソルバー／入力データは不変）。
+///
+/// - 河口ビーコン: 赤い垂直線＋十字。位置は実河道の河口（OSM）を優先。
+/// - 実河道: OSM の河道中心線（蛇行・分流を含む実データ）を地形標高に
+///   ドレープした幅付きリボンと岸線で描く。直線的なスタイライズ線は廃止。
+fn create_river_meshes(
     device: &wgpu::Device,
     rivers: &[crate::config::RiverConfig],
+    channels: Option<&RiverChannelFile>,
     geo_converter: &GeoConverter,
     seafloor: &Seafloor,
     vertical_scale: f32,
-) -> Option<GpuFlowMesh> {
+) -> RiverMeshes {
+    let beacons = river_beacon_vertices(rivers, channels, geo_converter, seafloor, vertical_scale);
+    let meshes = channels.map(|file| {
+        river_channel::build_channel_meshes(file, rivers, geo_converter, seafloor, vertical_scale)
+    });
+    let (banks, fill) = match meshes {
+        Some(meshes) => (meshes.banks, meshes.fill),
+        None => (Vec::new(), Vec::new()),
+    };
+
+    let mut with_channels = beacons.clone();
+    with_channels.extend(banks);
+    let markers_with_channels = if with_channels.is_empty() {
+        None
+    } else {
+        Some(GpuFlowMesh::from_flow_vertices(device, &with_channels))
+    };
+    let has_channels = channels.is_some() && !fill.is_empty();
+    let beacons_only = if has_channels && !beacons.is_empty() {
+        Some(GpuFlowMesh::from_flow_vertices(device, &beacons))
+    } else {
+        None
+    };
+    let channel_fill = if fill.is_empty() {
+        None
+    } else {
+        Some(GpuFlowMesh::from_flow_vertices(device, &fill))
+    };
+    RiverMeshes { markers_with_channels, beacons_only, channel_fill }
+}
+
+/// 有効な河口ごとに赤い垂直ビーコン（地表から立ち上がる線＋頂部の十字）。
+/// 位置は実河道の河口（OSM 本流端点）を優先し、無ければ設定座標を使う。
+fn river_beacon_vertices(
+    rivers: &[crate::config::RiverConfig],
+    channels: Option<&RiverChannelFile>,
+    geo_converter: &GeoConverter,
+    seafloor: &Seafloor,
+    vertical_scale: f32,
+) -> Vec<FlowVertex> {
     let mut vertices = Vec::new();
     let world_scale = geo_converter.scale().max(1.0);
     let lift = world_scale * 0.0006; // 地形面のわずかに上（Zファイティング防止）
     let beacon_height = world_scale * 0.03;
     let arm = world_scale * 0.004;
-    let step_deg = 0.022_f64; // 約 2.4 km / ステップ
-    let line_offset = world_scale * 0.0006; // 河川ラインの太さ（平行3本）
     let red = [1.0, 0.25, 0.2];
-    let blue = [0.30, 0.60, 1.0];
 
     for river in rivers {
         if !river.enabled {
             continue;
         }
-        let ground = seafloor.elevation_at(river.longitude, river.latitude).max(0.0);
-        let base = geo_converter.geo_to_world(river.longitude, river.latitude);
+        let (longitude, latitude) = channels
+            .and_then(|file| file.rivers.iter().find(|c| c.id == river.id))
+            .map(|channel| (channel.mouth[0], channel.mouth[1]))
+            .unwrap_or((river.longitude, river.latitude));
+        let ground = seafloor.elevation_at(longitude, latitude).max(0.0);
+        let base = geo_converter.geo_to_world(longitude, latitude);
         let base_y = ground * vertical_scale + lift;
         let bottom = [base[0], base_y, base[2]];
         let top = [base[0], base_y + beacon_height, base[2]];
 
-        // 赤いビーコン（垂直線）と頂部・地表の十字。
         vertices.push(FlowVertex { position: bottom, color: red });
         vertices.push(FlowVertex { position: top, color: red });
         for center in [top, bottom] {
@@ -1199,50 +1306,6 @@ fn create_river_markers(
             vertices.push(FlowVertex { position: [center[0], center[1], center[2] - arm], color: red });
             vertices.push(FlowVertex { position: [center[0], center[1], center[2] + arm], color: red });
         }
-
-        // 陸地側の探索: 8方位のうち最も標高が上がる方向へ河川ラインを伸ばす。
-        let mut best_dir = (0.0_f64, 1.0_f64); // 既定は北（内陸側）
-        let mut best_gain = f32::NEG_INFINITY;
-        for k in 0..8 {
-            let angle = std::f64::consts::TAU * k as f64 / 8.0;
-            let (east, north) = (angle.sin(), angle.cos());
-            let gain = seafloor.elevation_at(
-                river.longitude + east * step_deg,
-                river.latitude + north * step_deg,
-            );
-            if gain > best_gain {
-                best_gain = gain;
-                best_dir = (east, north);
-            }
-        }
-        // ワールド座標の方向（x=東, z=南）と垂直オフセット。
-        let dir_len = (best_dir.0 * best_dir.0 + best_dir.1 * best_dir.1).sqrt().max(1.0e-9);
-        let (wx, wz) = (best_dir.0 / dir_len, -best_dir.1 / dir_len);
-        let (px, pz) = (-wz as f32 * line_offset, wx as f32 * line_offset);
-
-        let mut prev = bottom;
-        for step in 1..=5 {
-            let lon = river.longitude + best_dir.0 * step_deg * step as f64;
-            let lat = river.latitude + best_dir.1 * step_deg * step as f64;
-            let elevation = seafloor.elevation_at(lon, lat);
-            if elevation < 0.0 {
-                break; // 水域に入ったらそこで止める（陸地だけに描く）
-            }
-            let mut next = geo_converter.geo_to_world(lon, lat);
-            next[1] = elevation * vertical_scale + lift;
-            for offset in [-1.0_f32, 0.0, 1.0] {
-                let a = [prev[0] + px * offset, prev[1], prev[2] + pz * offset];
-                let b = [next[0] + px * offset, next[1], next[2] + pz * offset];
-                vertices.push(FlowVertex { position: a, color: blue });
-                vertices.push(FlowVertex { position: b, color: blue });
-            }
-            prev = next;
-        }
     }
-
-    if vertices.is_empty() {
-        None
-    } else {
-        Some(GpuFlowMesh::from_flow_vertices(device, &vertices))
-    }
+    vertices
 }
