@@ -788,7 +788,7 @@ impl FlowParticleSystem {
 
     /// プランクトン粒子専用の頂点生成。
     ///
-    /// 各粒子の現在位置を、**プランクトン濃度で色分け**して返す。
+    /// 各粒子の軌跡の最後の複数点を、**プランクトン濃度で色分け**して返す。
     /// 現在の `color_mode` に関わらず、常に `plankton_color` を使う。
     /// これにより、プランクトン表示がオンのときは粒子が常に
     /// プランクトン濃度で色分けされる（流速や水温モードでも）。
@@ -796,27 +796,44 @@ impl FlowParticleSystem {
     /// 軌道は `update()` 内の RK4 積分で正確に計算されるため、
     /// 粒子は実際の流場で流される。深度バンド・ブルーム抽出しきい値は
     /// `options` に従って適用される。
+    ///
+    /// 軌跡の最後の 8 点を返すことで、流線のような軌跡効果を持たせ、
+    /// プランクトンが海流に乗って流れている様子を視覚的に強調する。
+    /// 古い点ほど薄くなる（アルファ値は変更できないが、色を暗くする）。
     pub fn plankton_point_vertices(&self, reference_mmol: f32) -> Vec<FlowVertex> {
         let mut vertices = Vec::new();
         let options = &self.options;
         let reference = reference_mmol.max(0.01);
+        // 軌跡の最後の 8 点を描画（trail 効果）
+        const TRAIL_LENGTH: usize = 8;
 
         for particle in &self.particles {
-            let Some(last) = particle.trail.last() else {
+            if particle.trail.is_empty() {
                 continue;
-            };
-            // 深度バンド・湧昇抽出・ブルーム抽出を適用
+            }
+            let last = particle.trail.last().unwrap();
+            // 深度バンド・湧昇抽出・ブルーム抽出を適用（最新の点で判定）
             if !options.passes_geo(last.longitude, last.latitude, last.depth_m, last.w_mps)
                 || !options.passes_plankton(last.plankton_mmol)
             {
                 continue;
             }
-            // 常にプランクトン濃度で色分け（現在の color_mode に関わらず）
-            let color = crate::flow_display::plankton_color(last.plankton_mmol, reference);
-            vertices.push(FlowVertex {
-                position: last.world,
-                color,
-            });
+            // 軌跡の最後の TRAIL_LENGTH 点を描画
+            let start = particle.trail.len().saturating_sub(TRAIL_LENGTH);
+            for (i, point) in particle.trail.iter().skip(start).enumerate() {
+                let is_last = i == particle.trail.len() - start - 1;
+                // 常にプランクトン濃度で色分け（現在の color_mode に関わらず）
+                let mut color = crate::flow_display::plankton_color(point.plankton_mmol, reference);
+                // 古い点は暗くする（trail 効果）
+                if !is_last {
+                    let fade = 0.4 + 0.6 * (i as f32 / (TRAIL_LENGTH - 1) as f32);
+                    color = [color[0] * fade, color[1] * fade, color[2] * fade];
+                }
+                vertices.push(FlowVertex {
+                    position: point.world,
+                    color,
+                });
+            }
         }
 
         vertices

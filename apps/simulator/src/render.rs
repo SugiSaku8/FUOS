@@ -1031,18 +1031,14 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 } else {
                     None
                 };
-                // プランクトン粒子がオンのときは、流線（トレーサーの線＋十字マーカー）を
-                // 非表示にする。プランクトン粒子自体が海流で流されるので、流線は冗長。
-                // これにより「プランクトンを押すと謎の線が出る」問題を解消する。
-                let show_flow_lines = !terrain_only
-                    && !(view.show_plankton_map && gpu_plankton_particles.vertex_count() > 0)
-                    && view.mode != ViewMode::Plankton;
+                // 流線（トレーサー）はプランクトンモード以外のすべてのモードで表示。
+                // プランクトンモードでは、流線は非表示でプランクトン粒子のみ表示。
+                let in_plankton_mode = view.mode == ViewMode::Plankton;
+                let show_flow_lines = !terrain_only && !in_plankton_mode;
                 let flow_arg = if show_flow_lines { Some(&gpu_flow) } else { None };
-                // プランクトン粒子を粒子ドットパイプラインで描画。
-                // 流線トレーサー（gpu_particle_dots）とプランクトン粒子を同じパイプラインで
-                // 描画するため、プランクトン表示がオンのときは plankton_particles を渡し、
-                // オフのときは空の gpu_particle_dots を渡す。
-                let plankton_arg = if !terrain_only && view.show_plankton_map && gpu_plankton_particles.vertex_count() > 0 {
+                // プランクトン粒子はプランクトンモード時のみ表示。
+                // 他のモードでは流線が表示されるので、プランクトン粒子は非表示。
+                let plankton_arg = if !terrain_only && in_plankton_mode && view.show_plankton_map && gpu_plankton_particles.vertex_count() > 0 {
                     Some(&gpu_plankton_particles)
                 } else {
                     None
