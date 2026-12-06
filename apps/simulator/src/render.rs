@@ -33,7 +33,7 @@ use crate::{
     view_state::{
         ChlObservationInfo, PanelStats, PlanktonSource, Playback, RiverChannelInfo, RiverInfo,
         SurfaceSalinityStats, TimelineInfo, ViewMode, ViewState,
-        playback_after_seek, resolve_seek_target,
+        playback_after_seek, replay_particle_speed, resolve_seek_target,
     },
 };
 
@@ -373,11 +373,22 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     let start_field = engine.initial_field().clone();
     history.pin_start(0, 0.0, &start_field);
     history.push(initial_step, initial_time, &initial_field);
-    let mut displayed_field = initial_field;
+    let mut displayed_field = initial_field.clone();
     let mut displayed_step = initial_step;
     let mut displayed_time = initial_time;
     // 現在の表示フレームがディスクの保存データ由来か（パネルのバッジ用）。
     let mut displayed_from_disk = false;
+    // 表示前線（遅延キューを通った表示可能な最新 = 計算の約3秒前）。
+    // 計算・履歴の記録は表示状態に関係なく常に進む。ライブ表示はこれに追従し、
+    // 過去シーク・再生はこの前線までにクランプされる。
+    let mut live_field = initial_field;
+    let mut live_step = initial_step;
+    let mut live_time = initial_time;
+    let mut live_revision = 0_u64;
+    let mut displayed_follows_live = true;
+    let mut shown_live_revision = 0_u64;
+    // ▶ 再生のプレイヘッド（シミュレーション秒）。停止中は displayed_time に同期。
+    let mut replay_time = initial_time;
     let mut latest_computed_step = initial_step;
     let mut latest_computed_time = initial_time;
     let mut latest_computed_finished = engine.is_finished();
@@ -436,8 +447,8 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
             snapshot_interval as f64 * config.simulation.dt_seconds as f64
         );
     }
-    println!("      シークは表示だけの巻き戻し（計算は裏で継続）。End / ⏭ ライブで最新へ追従復帰");
-    println!("      ショートカット（メイン窓）: 1-7 観測モード / 0 湧昇解除 / B 地形のみ / F PNG保存 / R 全域 / P 表示停止");
+    println!("      シークは表示だけ。過去を指すと停止 → ▶再生でその地点から再生 → ⏭ライブ（End）で最新（3秒遅延前線）へ");
+    println!("      ショートカット（メイン窓）: 1-7 観測モード / 0 湧昇解除 / B 地形のみ / F PNG保存 / R 全域 / P 停止・再生");
 
     let mut last_frame = Instant::now();
     let mut next_frame = Instant::now();
@@ -493,7 +504,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 let timeline = TimelineInfo {
                     history_len: history.len(),
                     start_time: history.first_time().unwrap_or(0.0),
-                    end_time: history.last_time().unwrap_or(config.simulation.duration_seconds),
+                    end_time: live_time,
                     displayed_time,
                     max_time: config.simulation.duration_seconds.max(1.0),
                     delay_seconds: render_delay.as_secs_f32(),
@@ -533,13 +544,16 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     last_trail = view.trail_points;
                 }
 
-                // タイムラインシーク = 表示だけの巻き戻し。ソルバーと履歴の記録は
-                // 裏で続き（計算前線は進み続け）、最新快照への切替・明示的な
-                // ライブ復帰（End / ⏭ ライブ）で遅延キューへの追従を再開する。
-                // 過去は保存データ（チェックポイント）から読み込んで再生する。
-                let seek_index =
-                    resolve_seek_target(history.times(), displayed_time, &actions, &timeline);
-                if let Some(index) = seek_index {
+                // タイムラインシーク = 表示だけの操作。ソルバーと履歴の記録は
+                // 裏で続き（計算前線は進み続ける）。過去を指したら既定は停止（Paused）。
+                // ▶ 再生でその地点から履歴を前へ再生し、表示前線に追いつくとライブに戻る。
+                // ⏭ ライブ（End）で表示前線（計算の約3秒前）への追従を再開する。
+                if actions.seek_latest {
+                    view.go_live();
+                    displayed_follows_live = false; // メインループで前線を再表示
+                } else if let Some(index) =
+                    resolve_seek_target(history.times(), displayed_time, &actions, &timeline)
+                {
                     let from_disk = history.is_disk(index);
                     if let (Some((step, time)), Some(field)) =
                         (history.meta(index), history.reconstruct(index))
@@ -548,11 +562,13 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         displayed_step = step;
                         displayed_time = time;
                         displayed_from_disk = from_disk;
+                        replay_time = time;
+                        displayed_follows_live = false;
                         // 粒子はシーク先の流場で仕切り直す（表示専用）。
                         particles = make_particles(&active_seeds, &config, &seafloor, view.region());
                         particles.set_max_trail_points(view.trail_points);
-                        view.playback = playback_after_seek(index, history.len(), actions.seek_latest);
-                        // 生物場は快照に含まれず、巻き戻さない。過去表示中は
+                        view.playback = playback_after_seek(time, timeline.end_time, false);
+                        // 生物場は快照に含まれず、巻き戻さない。停止・再生中は
                         // 一時停止し、ライブ復帰で続きから再開する（表示専用診断）。
                         println!(
                             "Time Finder: view step={} t={:.3}s ({} / {} / 計算は t={:.3}s まで)",
@@ -624,20 +640,55 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         delay_queue.pop_front();
                     }
                 }
-                // 表示停止・過去表示中は遅延キューを適用しない（計算と履歴の
-                // 記録は裏で継続）。ライブ復帰時はキューがすぐ追いつく。
-                if view.playback.follows_live() {
-                    while delay_queue
-                        .front()
-                        .map(|snapshot| snapshot.published_at.elapsed() >= render_delay)
-                        .unwrap_or(false)
-                    {
-                        if let Some(snapshot) = delay_queue.pop_front() {
-                            displayed_step = snapshot.step;
-                            displayed_time = snapshot.time_seconds;
-                            displayed_field = snapshot.field;
+                // 遅延キューは表示状態に関係なく常に流す。3秒経過した快照を
+                // 表示前線（live_*）へ取り込む。計算と履歴の記録は裏で継続。
+                while delay_queue
+                    .front()
+                    .map(|snapshot| snapshot.published_at.elapsed() >= render_delay)
+                    .unwrap_or(false)
+                {
+                    if let Some(snapshot) = delay_queue.pop_front() {
+                        live_step = snapshot.step;
+                        live_time = snapshot.time_seconds;
+                        live_field = snapshot.field;
+                        live_revision += 1;
+                    }
+                }
+
+                // 表示はプレイヤー型の状態機械。計算はどの状態でも止まらない。
+                match view.playback {
+                    Playback::Live => {
+                        // 表示前線に追従。前線が更新されたとき（または復帰時）だけ複製。
+                        if !displayed_follows_live || shown_live_revision != live_revision {
+                            displayed_field = live_field.clone();
+                            displayed_step = live_step;
+                            displayed_time = live_time;
                             displayed_from_disk = false;
+                            shown_live_revision = live_revision;
                         }
+                        displayed_follows_live = true;
+                        replay_time = live_time;
+                    }
+                    Playback::Replaying => {
+                        displayed_follows_live = false;
+                        // 停止地点から履歴を前へ再生（実時間 × 再生速度）。
+                        replay_time +=
+                            wall_dt.min(0.05) as f64 * view.replay_speed.max(0.0) as f64;
+                        if replay_time >= live_time - 1.0e-6 {
+                            // 表示前線に追いついたらライブ追従へ戻る。
+                            view.playback = Playback::Live;
+                        } else if let Some((step, from_disk)) =
+                            history.sample_into(replay_time, &mut displayed_field)
+                        {
+                            displayed_step = step;
+                            displayed_time = replay_time;
+                            displayed_from_disk = from_disk;
+                        }
+                    }
+                    Playback::Paused => {
+                        // 過去を指した既定。その時刻で凍結（計算は裏で継続）。
+                        displayed_follows_live = false;
+                        replay_time = displayed_time;
                     }
                 }
 
@@ -657,7 +708,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 if !terrain_only {
                 // NPZD+Si プランクトンモデルを表示中の海流・実水温・実塩分で
                 // 進める（表示専用）。生物時間 = 実時間 × 加速倍率。
-                // 表示停止・過去表示中は生物時間も止める（巻き戻さない）。
+                // 停止・再生中は生物時間も止める（巻き戻さない）。
                 // 「衛星観測（固定）」ソースでは時間発展させない（スナップショット表示）。
                 // 成長スライダーは珪藻 Vmax。鞭毛藻は既定比（×0.6）で追従させ、
                 // 「大型・速い成長 / 小型・低栄養塩に強い」の群特性を保つ。
@@ -701,16 +752,17 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 particles.set_plankton(&plankton_field);
                 particles.set_salinity(displayed_field.salinity().field().as_slice());
 
-                // 粒子はライブと過去表示（Review）のどちらでも動かす。
-                // 過去表示中は「その時点の流場」でトレーサーが流れる。
-                // 表示停止（Paused）だけ完全凍結（PNG 撮影用）。
-                if view.playback != Playback::Paused {
+                // 粒子はライブと再生（Replaying）のどちらでも動かす。
+                // 再生中は「その時点の流場」でトレーサーが流れる。
+                // 停止（Paused）だけ完全凍結（PNG 撮影用）。
+                if view.playback.moves_particles() {
                     particles.update_styled(
                         displayed_field.velocity(),
                         temperature_slice,
                         &converter,
                         wall_dt.min(0.05),
-                        config.render.particle_speed_multiplier,
+                        config.render.particle_speed_multiplier
+                            * replay_particle_speed(view.playback, view.replay_speed),
                         displayed_time,
                         config.render.particle_disappear_speed_mps,
                         &view.flow_options(),
@@ -863,7 +915,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         surface_salinity_stats(&displayed_field, &seafloor, view.region());
 
                     // NPZ 統計と表層平均 P の時系列（表示用の診断）。
-                    // 生物時間が進むライブ中だけ記録する（過去表示中は凍結）。
+                    // 生物時間が進むライブ中だけ記録する（停止・再生中は凍結）。
                     stats.bio = bio.stats();
                     if view.playback.follows_live() {
                         stats.bio_history.push(stats.bio.surface_mean_p);

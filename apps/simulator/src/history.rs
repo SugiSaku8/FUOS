@@ -395,33 +395,151 @@ impl HistoryStore {
         field
     }
 
-    /// 保存データから 1 場を読み込む（キャッシュにあればそれを使う）。
+    /// 保存データから 1 場を所有値として読み込む（シーク確定用・LRU キャッシュ経由）。
     fn load_disk(&mut self, step: u64, index: usize) -> Option<OceanField> {
-        let disk = self.checkpoints.get(index)?;
-        if let Some(position) = self.disk_cache.iter().position(|(cached, _)| *cached == step) {
-            let entry = self.disk_cache.remove(position)?;
-            let field = entry.1.clone();
-            self.disk_cache.push_back(entry);
-            return Some(field);
+        if !self.ensure_disk_cached(step, index) {
+            return None;
         }
+        self.disk_cache.iter().find(|(cached, _)| *cached == step).map(|(_, field)| field.clone())
+    }
+
+    /// ディスク点を LRU キャッシュに確保する（clone しない・毎フレームの再生用）。
+    ///
+    /// キャッシュにあれば LRU を_touch_するだけ。無ければファイルを読んで入れる。
+    /// ▶ 再生の時間補間は隣接2点を毎フレーム参照するので、ここで全场を clone
+    /// すると ×16 再生時に描画が重くなる。キャッシュ内の場を不変借用して補間する。
+    fn ensure_disk_cached(&mut self, step: u64, index: usize) -> bool {
+        if let Some(position) = self.disk_cache.iter().position(|(cached, _)| *cached == step) {
+            if let Some(entry) = self.disk_cache.remove(position) {
+                self.disk_cache.push_back(entry);
+            }
+            return true;
+        }
+        let Some(disk) = self.checkpoints.get(index) else { return false };
         let path = disk.state_path.clone();
         match RestartReader::read(&path) {
             Ok(field) => {
-                let n = self.values_per_field;
-                if field.velocity().u().as_slice().len() != n {
+                if field.velocity().u().as_slice().len() != self.values_per_field {
                     eprintln!("チェックポイントの格子サイズが一致しません: {}", path.display());
-                    return None;
+                    return false;
                 }
-                self.disk_cache.push_back((step, field.clone()));
+                self.disk_cache.push_back((step, field));
                 while self.disk_cache.len() > DISK_CACHE_CAPACITY {
                     self.disk_cache.pop_front();
                 }
-                Some(field)
+                true
             }
             Err(error) => {
                 eprintln!("チェックポイントを読み込めません {}: {error:#}", path.display());
-                None
+                false
             }
+        }
+    }
+
+    /// 時刻 t の場を**時間補間**して `out` に書き込む（▶ 再生用・表示専用）。
+    ///
+    /// 履歴の隣接2快照を t で線形補間する。直近 RAM は細点（≈0.1 s）、
+    /// 過去はディスク保存点（≈6 s）なので、補間がないと過去再生が
+    /// 保存間隔ごとのコマ送りになる。補間は表示だけで、保存データ・
+    /// ソルバーは一切変更しない。返り値は (floor 快照の step, ディスク由来か)。
+    pub fn sample_into(&mut self, t: f64, out: &mut OceanField) -> Option<(u64, bool)> {
+        if self.seek.is_empty() {
+            return None;
+        }
+        let n = self.values_per_field;
+        {
+            let v = out.velocity();
+            if v.u().as_slice().len() != n
+                || v.v().as_slice().len() != n
+                || v.w().as_slice().len() != n
+                || out.temperature().field().as_slice().len() != n
+                || out.salinity().field().as_slice().len() != n
+            {
+                return None;
+            }
+        }
+        let t = t.clamp(self.seek_times[0], *self.seek_times.last().unwrap());
+        // 隣接2点（floor / ceil）と補間係数 alpha を求める。
+        let hi = self.seek_times.partition_point(|&x| x < t); // 最初の t 以上
+        let (i0, i1, alpha) = if hi < self.seek_times.len() && self.seek_times[hi] == t {
+            (hi, hi, 0.0_f64) // ちょうど快照点
+        } else if hi >= self.seek_times.len() {
+            (self.seek.len() - 1, self.seek.len() - 1, 0.0_f64)
+        } else if hi == 0 {
+            (0, 0, 0.0_f64)
+        } else {
+            let t0 = self.seek_times[hi - 1];
+            let t1 = self.seek_times[hi];
+            let a = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+            (hi - 1, hi, a.clamp(0.0, 1.0))
+        };
+        let (step0, _, loc0) = self.seek[i0];
+        let (step1, _, loc1) = self.seek[i1];
+        // ディスク点は先に LRU キャッシュへ確保する（毎フレームの全场 clone を避ける）。
+        if let Loc::Disk(d) = loc0 {
+            self.ensure_disk_cached(step0, d);
+        }
+        if i1 != i0 {
+            if let Loc::Disk(d) = loc1 {
+                self.ensure_disk_cached(step1, d);
+            }
+        }
+        // 以降は self を不変借用して補間元スライスを取り出す（キャッシュ内を参照）。
+        let s0 = self.loc_slices(loc0)?;
+        let s1 = if i1 != i0 { self.loc_slices(loc1).unwrap_or(s0) } else { s0 };
+        let a = if i1 != i0 { alpha as f32 } else { 0.0 };
+        let vel = out.velocity_mut();
+        lerp_slice(vel.u_mut().as_mut_slice(), s0.0, s1.0, a);
+        lerp_slice(vel.v_mut().as_mut_slice(), s0.1, s1.1, a);
+        lerp_slice(vel.w_mut().as_mut_slice(), s0.2, s1.2, a);
+        lerp_slice(out.temperature_mut().field_mut().as_mut_slice(), s0.3, s1.3, a);
+        lerp_slice(out.salinity_mut().field_mut().as_mut_slice(), s0.4, s1.4, a);
+        let from_disk =
+            matches!(loc0, Loc::Disk(_)) || (i1 != i0 && matches!(loc1, Loc::Disk(_)));
+        Some((step0, from_disk))
+    }
+
+    /// シーク点の (u, v, w, T, S) スライス。RAM/アンカーは Entry、ディスクは LRU キャッシュ内。
+    /// ディスク点は先に [`ensure_disk_cached`](Self::ensure_disk_cached) で確保しておく。
+    fn loc_slices(&self, loc: Loc) -> Option<FieldSlices<'_>> {
+        match loc {
+            Loc::Pinned => {
+                let e = self.pinned.as_ref()?;
+                Some((e.u.as_slice(), e.v.as_slice(), e.w.as_slice(), e.temperature.as_slice(), e.salinity.as_slice()))
+            }
+            Loc::Ram(i) => {
+                let e = self.ram.get(i)?;
+                Some((e.u.as_slice(), e.v.as_slice(), e.w.as_slice(), e.temperature.as_slice(), e.salinity.as_slice()))
+            }
+            Loc::Disk(index) => {
+                let step = self.checkpoints.get(index)?.step;
+                let (_, f) = self.disk_cache.iter().find(|(cached, _)| *cached == step)?;
+                let v = f.velocity();
+                Some((
+                    v.u().as_slice(),
+                    v.v().as_slice(),
+                    v.w().as_slice(),
+                    f.temperature().field().as_slice(),
+                    f.salinity().field().as_slice(),
+                ))
+            }
+        }
+    }
+}
+
+/// 1 快照の (u, v, w, T, S) スライス束（補間元）。
+type FieldSlices<'a> = (&'a [f32], &'a [f32], &'a [f32], &'a [f32], &'a [f32]);
+
+/// out = a + (b - a) * t（要素ごと・表示専用の時間補間）。
+fn lerp_slice(out: &mut [f32], a: &[f32], b: &[f32], t: f32) {
+    let n = out.len().min(a.len()).min(b.len());
+    if t <= 0.0 {
+        out[..n].copy_from_slice(&a[..n]);
+    } else if t >= 1.0 {
+        out[..n].copy_from_slice(&b[..n]);
+    } else {
+        for i in 0..n {
+            out[i] = a[i] + (b[i] - a[i]) * t;
         }
     }
 }
@@ -698,5 +816,103 @@ mod tests {
         *wrong.temperature_mut() = TemperatureField::new(grid);
         assert!(!history.push(183, 1.83, &wrong), "サイズ不一致は拒否");
         assert_eq!(history.len(), 3);
+    }
+
+    #[test]
+    fn replay_interpolates_between_ram_snapshots() {
+        let base = field_with(0.0);
+        let mut history = HistoryStore::new(&base, 0, ram_only()).unwrap();
+        history.push(0, 0.0, &field_with(0.0));
+        history.push(100, 1.0, &field_with(2.0));
+        let mut out = field_with(99.0); // 任意の初期値（上書きされる）
+        // t=0.5 は 0→2 の中間 → u=1, T=16, S=34.1。
+        let (step, disk) = history.sample_into(0.5, &mut out).unwrap();
+        assert_eq!(step, 0, "floor 快照の step");
+        assert!(!disk);
+        assert!(out.velocity().u().as_slice().iter().all(|&x| (x - 1.0).abs() < 1.0e-6));
+        assert!(out.velocity().v().as_slice().iter().all(|&x| (x - 2.0).abs() < 1.0e-6));
+        assert!(out.temperature().field().as_slice().iter().all(|&x| (x - 16.0).abs() < 1.0e-5));
+        assert!(out.salinity().field().as_slice().iter().all(|&x| (x - 34.1).abs() < 1.0e-5));
+        // 快照ちょうどはその点（補間なし）。
+        let (step, _) = history.sample_into(1.0, &mut out).unwrap();
+        assert_eq!(step, 100);
+        assert!(out.velocity().u().as_slice().iter().all(|&x| (x - 2.0).abs() < 1.0e-6));
+    }
+
+    #[test]
+    fn replay_interpolates_across_disk_and_ram() {
+        let root = temp_root("replay-disk");
+        write_checkpoint(&root, "test", 0.01, 600, 6.0, &field_with(6.0));
+        let mut history = HistoryStore::new(&field_with(12.0), 1200, disk_options(&root)).unwrap();
+        history.pin_start(0, 0.0, &field_with(0.0));
+        history.push(1200, 12.0, &field_with(12.0));
+        let mut out = field_with(0.0);
+        // t=9 は保存点 6（ディスク）と RAM 12 の中間 → u=9・ディスク由来。
+        let (step, disk) = history.sample_into(9.0, &mut out).unwrap();
+        assert_eq!(step, 600);
+        assert!(disk, "保存点を含む補間はディスク由来");
+        assert!(out.velocity().u().as_slice().iter().all(|&x| (x - 9.0).abs() < 1.0e-6));
+        // 保存点ちょうどはディスクからその値。
+        let (step, disk) = history.sample_into(6.0, &mut out).unwrap();
+        assert_eq!(step, 600);
+        assert!(disk);
+        assert!(out.velocity().u().as_slice().iter().all(|&x| (x - 6.0).abs() < 1.0e-6));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_clamps_to_available_range() {
+        let base = field_with(0.0);
+        let mut history = HistoryStore::new(&base, 0, ram_only()).unwrap();
+        history.push(0, 0.0, &field_with(0.0));
+        history.push(100, 1.0, &field_with(2.0));
+        history.push(200, 2.0, &field_with(4.0));
+        let mut out = field_with(0.0);
+        // 範囲外は端にクランプ（先頭 / 末尾）。
+        history.sample_into(-5.0, &mut out).unwrap();
+        assert!(out.velocity().u().as_slice().iter().all(|&x| x == 0.0));
+        history.sample_into(99.0, &mut out).unwrap();
+        assert!(out.velocity().u().as_slice().iter().all(|&x| x == 4.0));
+        // 空履歴は None。
+        let mut empty = HistoryStore::new(&base, 0, ram_only()).unwrap();
+        assert!(empty.sample_into(0.5, &mut out).is_none());
+    }
+
+    #[test]
+    fn replay_disk_sampling_reuses_cache_without_growing_it() {
+        // ▶ 再生は隣接2保存点を毎フレーム参照する。LRU キャッシュが効いて
+        // いれば、同じ区間を何百フレーム再生してもキャッシュは増えず、値も安定。
+        let root = temp_root("replay-cache");
+        write_checkpoint(&root, "test", 0.01, 600, 6.0, &field_with(6.0));
+        write_checkpoint(&root, "test", 0.01, 1200, 12.0, &field_with(12.0));
+        let mut history = HistoryStore::new(&field_with(12.0), 1200, disk_options(&root)).unwrap();
+        let mut out = field_with(0.0);
+        for frame in 0..240 {
+            let t = 6.0 + (frame as f64 / 240.0) * 6.0; // 6→12 s を往復せず前進
+            let (step, disk) = history.sample_into(t, &mut out).unwrap();
+            assert_eq!(step, 600);
+            assert!(disk);
+            let expected = t as f32; // u は時刻に比例（6→12）
+            assert!(out.velocity().u().as_slice().iter().all(|&x| (x - expected).abs() < 1.0e-4));
+            assert!(history.disk_cache.len() <= DISK_CACHE_CAPACITY, "キャッシュが上限を超えない");
+        }
+        // 2点だけ参照したのでキャッシュは 2 点（全场 clone の無駄が無い）。
+        assert_eq!(history.disk_cache.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_quarter_point_interpolation_is_linear() {
+        let base = field_with(0.0);
+        let mut history = HistoryStore::new(&base, 0, ram_only()).unwrap();
+        history.push(0, 0.0, &field_with(0.0));
+        history.push(100, 4.0, &field_with(8.0));
+        let mut out = field_with(0.0);
+        // t=1 は 0→4 s の 1/4 → u = 0 + (8-0)*0.25 = 2。
+        history.sample_into(1.0, &mut out).unwrap();
+        assert!(out.velocity().u().as_slice().iter().all(|&x| (x - 2.0).abs() < 1.0e-6));
+        // t=3 は 3/4 → u = 6。
+        history.sample_into(3.0, &mut out).unwrap();
+        assert!(out.velocity().u().as_slice().iter().all(|&x| (x - 6.0).abs() < 1.0e-6));
     }
 }

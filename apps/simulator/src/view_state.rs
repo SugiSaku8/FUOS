@@ -123,30 +123,55 @@ impl PanelTab {
     }
 }
 
-/// 表示の再生状態。
+/// 表示の再生状態（ビデオプレイヤー型のタイムファインダー）。
+///
+/// 計算スレッドはこの状態に関係なく**always 進む**。表示だけがこの状態に従う:
+/// - [`Live`](Playback::Live): 遅延キュー前線（計算の約3秒前）に追従。
+/// - [`Paused`](Playback::Paused): 過去を指したときの既定。その時刻で凍結。
+/// - [`Replaying`](Playback::Replaying): 停止地点から履歴を前へ再生。前線に追いつくと Live。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Playback {
-    /// 遅延キューに追従してライブ表示。
+    /// 遅延キュー前線（表示可能な最新 = 計算の約3秒前）に追従するライブ表示。
     Live,
-    /// 表示を凍結（計算は裏で継続）。
+    /// 表示を凍結（過去シークの既定・⏸ 停止）。計算は裏で継続。
     Paused,
-    /// 過去のスナップショットを閲覧中。計算と履歴の記録は裏で続き、
-    /// ライブ復帰（End / ⏭ ライブ）で計算前線への追従を再開する。
-    Review,
+    /// 停止地点から履歴を前へ再生（▶ 再生）。表示前線に追いつくと自動で Live。
+    /// 計算と履歴の記録は裏で続き、再生は保存データ＋直近RAMを読むだけ。
+    Replaying,
 }
 
 impl Playback {
     pub fn label(self) -> &'static str {
         match self {
             Self::Live => "ライブ",
-            Self::Paused => "表示停止",
-            Self::Review => "過去表示",
+            Self::Paused => "停止",
+            Self::Replaying => "再生",
         }
     }
 
-    /// 遅延キューに追従するライブ表示かどうか。
+    /// 遅延キュー前線に追従するライブ表示かどうか。
     pub fn follows_live(self) -> bool {
         matches!(self, Self::Live)
+    }
+
+    /// 粒子（トレーサー）を動かすか。停止中だけ完全凍結（PNG 撮影用）。
+    pub fn moves_particles(self) -> bool {
+        !matches!(self, Self::Paused)
+    }
+}
+
+/// 再生速度の選択肢（実時間1秒あたりに進めるシミュレーション秒）。
+pub const REPLAY_SPEEDS: [f32; 6] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
+
+/// ▶ 再生中の粒子（トレーサー）の見た目速度倍率。
+///
+/// 再生速度に合わせて流線も速く／遅く進める（表示専用・物理は不変）。
+/// ライブ・停止は基準速度（×1）。粒子の歩幅は `speed_multiplier` で決まる
+/// （dt ではなく格子幅基準の見た目歩幅）ので、この倍率をそこへ掛ける。
+pub fn replay_particle_speed(playback: Playback, replay_speed: f32) -> f32 {
+    match playback {
+        Playback::Replaying => replay_speed.max(0.0),
+        _ => 1.0,
     }
 }
 
@@ -292,6 +317,8 @@ pub struct ViewState {
     /// 表示する湧昇中心の数（1–24）。
     pub hotspot_count: usize,
     pub playback: Playback,
+    /// 再生速度（実時間1秒あたりに進めるシミュレーション秒）。▶ 再生で使う。
+    pub replay_speed: f32,
     pub lon_range: (f64, f64),
     pub lat_range: (f64, f64),
     /// 表示領域（この経度帯・緯度帯だけ表示）。既定は計算領域全体。
@@ -377,6 +404,7 @@ impl ViewState {
             show_hotspots: false,
             hotspot_count: 8,
             playback: Playback::Live,
+            replay_speed: 1.0,
             lon_range,
             lat_range,
             display_lon: lon_range,
@@ -452,12 +480,22 @@ impl ViewState {
         }
     }
 
+    /// ▶/⏸ ボタン（P キー）のトグル。
+    ///
+    /// ライブ中は⏸でそのフレームを凍結（Paused）。停止中は▶でその地点から
+    /// 履歴を前へ再生（Replaying）。再生中は⏸で再び凍結。計算は常に裏で進む。
+    /// 最新（表示前線）へ戻るのは [`go_live`](Self::go_live)（⏭ ライブ / End）。
     pub fn toggle_playback(&mut self) {
         self.playback = match self.playback {
             Playback::Live => Playback::Paused,
-            // 表示停止・過去表示のどちらからもライブ追従へ戻る。
-            Playback::Paused | Playback::Review => Playback::Live,
+            Playback::Paused => Playback::Replaying,
+            Playback::Replaying => Playback::Paused,
         };
+    }
+
+    /// 表示前線（計算の約3秒前）へのライブ追従に戻る（⏭ ライブ / End）。
+    pub fn go_live(&mut self) {
+        self.playback = Playback::Live;
     }
 
     /// 表示領域を設定する。計算領域内にクランプ・順序整理し、
@@ -984,11 +1022,11 @@ pub struct SurfaceSalinityStats {
 /// まるごとシークできる。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimelineZone {
-    /// 計算済み（シーク可能・過去は保存データから読み込んで再生）。
+    /// 表示前線以下（シーク可能・過去は保存データから読み込んで再生）。
     Seekable,
-    /// 計算済みだが次のスナップショット未到着（シーク不可 → 最新快照へ）。
+    /// 計算済みだが3秒遅延バッファ内でまだ表示前線に届いていない（シーク不可 → 前線へ）。
     ComputedPending,
-    /// まだ計算していない未来（シーク不可 → 最新快照へ）。
+    /// まだ計算していない未来（シーク不可 → 前線へ）。
     Uncomputed,
 }
 
@@ -996,18 +1034,22 @@ pub enum TimelineZone {
 ///
 /// 3つの時計の構造をパネルに明示するためのデータ:
 /// - **ソルバー時計**: `dt_seconds` × step → `computed_time`（計算済み最新）。
+///   計算は表示状態に関係なく常に進む。
 /// - **履歴 = 保存データ**: `checkpoint_interval_steps` ごとにディスクへ保存
-///   （`checkpoint_dir`）。過去へのシークは保存データから読み込む。
+///   （`checkpoint_dir`）。過去へのシーク・再生は保存データから読み込む。
 ///   RAM は直近の細バッファ（`ram_len` / `ram_start_time`）だけ。
-///   計算開始 [`start_time`] から最新快照 [`end_time`] までまるごと再生可能。
-/// - **表示時計**: 遅延キュー（`delay_seconds`）を通った `displayed_time`。
-///   過去表示（Review）中は履歴の快照を指し、計算と履歴の記録は裏で続く。
+/// - **表示時計**: 遅延キュー（`delay_seconds`）を通った表示前線 [`end_time`]
+///   （= 計算の約3秒前）。ライブ表示はこれに追従。過去を指すと停止（Paused）、
+///   ▶再生でその地点から履歴を前へ再生し、前線に追いつくとライブに戻る。
+///   [`displayed_time`] は現在の表示時刻（再生中は連続的なプレイヘッド）。
 /// 生物時計（加速された別時計）は `PanelStats.bio` 側が持つ。
 #[derive(Clone, Debug, Default)]
 pub struct TimelineInfo {
     /// シーク可能な点数（保存点 + 直近 RAM + t=0 アンカーの統合）。
     pub history_len: usize,
     pub start_time: f64,
+    /// 表示前線（遅延キューを通った表示可能な最新時刻 = 計算の約3秒前）。
+    /// シーク・再生はこの時刻までにクランプされる。橙の計算前線はこれより先行する。
     pub end_time: f64,
     pub displayed_time: f64,
     pub max_time: f64,
@@ -1082,7 +1124,7 @@ impl TimelineInfo {
     }
 
     /// 時刻 t がスライダーのどのゾーンにあるか（ホバー説明用）。
-    /// 過去は保存データから読むので、計算済み範囲はすべて Seekable。
+    /// 表示前線以下はシーク可能。前線〜計算前線は3秒遅延バッファ（表示待ち）。
     pub fn zone_at(&self, t: f64) -> TimelineZone {
         if t <= self.end_time {
             TimelineZone::Seekable
@@ -1125,13 +1167,21 @@ pub struct UiActions {
     pub capture_png: bool,
 }
 
+/// 表示前線 `end_time` 以下の最後の快照添字（シーク可能な上限）。
+/// 履歴には計算前線までの点が入るが、表示できるのは遅延キュー前線まで。
+pub fn seekable_last_index(times: &[f64], end_time: f64) -> usize {
+    // times は昇順。end_time 以下の最後の点（なければ 0）。
+    times.partition_point(|&t| t <= end_time).saturating_sub(1)
+}
+
 /// パネルのシーク操作を履歴スナップショットの添字に解決する（表示専用）。
 ///
 /// 計算と履歴は一切変更しない。計算中に巻き戻してもソルバーは進み続け、
 /// シークは「表示する快照」だけを切り替える。過去は保存データから読む。
-/// - `seek_latest` → 最新快照（ライブ追従への復帰）
+/// 移動先は表示前線（`timeline.end_time`）までにクランプされる。
+/// - `seek_latest` → 表示前線の快照（ライブ復帰）
 /// - `seek_start` → 最古快照（計算開始時点）
-/// - `seek_relative` → 表示中時刻から ±n（ライブ表示は快照間の時刻もあるので最近傍から）
+/// - `seek_relative` → 表示中時刻から ±n（最近傍から数える）
 /// - `seek_fraction` → 全範囲スライダー位置 → 再生可能範囲へクランプ → 最近傍
 ///
 /// 移動先がない（履歴が空・相対移動が端に張り付く）場合は None。
@@ -1144,7 +1194,7 @@ pub fn resolve_seek_target(
     if times.is_empty() {
         return None;
     }
-    let last = times.len() - 1;
+    let last = seekable_last_index(times, timeline.end_time);
     if actions.seek_latest {
         return Some(last);
     }
@@ -1152,23 +1202,24 @@ pub fn resolve_seek_target(
         return Some(0);
     }
     if let Some(delta) = actions.seek_relative {
-        let current = nearest_snapshot_index(times, displayed_time).unwrap_or(last);
+        let current = nearest_snapshot_index(times, displayed_time).unwrap_or(last).min(last);
         let target = (current as i64 + delta as i64).clamp(0, last as i64) as usize;
         return if target != current { Some(target) } else { None };
     }
     actions.seek_fraction.map(|fraction| {
         let target = timeline.clamp_to_seekable(timeline.time_at_total_fraction(fraction));
-        nearest_snapshot_index(times, target).unwrap_or(0)
+        nearest_snapshot_index(times, target).unwrap_or(0).min(last)
     })
 }
 
-/// シーク後の再生状態。最新快照（または明示的なライブ復帰）なら Live、
-/// それ以外なら Review（過去表示）。どちらの場合も計算は裏で継続する。
-pub fn playback_after_seek(index: usize, history_len: usize, seek_latest: bool) -> Playback {
-    if seek_latest || index + 1 >= history_len {
+/// シーク後の再生状態。表示前線への到達（または明示的なライブ復帰）なら Live、
+/// それ以外（過去を指した）は **Paused（停止）** が既定。▶ 再生でその地点から
+/// 履歴を前へ再生できる。どちらの場合も計算は裏で継続する。
+pub fn playback_after_seek(target_time: f64, end_time: f64, seek_latest: bool) -> Playback {
+    if seek_latest || target_time >= end_time - 1.0e-6 {
         Playback::Live
     } else {
-        Playback::Review
+        Playback::Paused
     }
 }
 
@@ -1821,22 +1872,62 @@ mod tests {
     }
 
     #[test]
-    fn seek_into_past_keeps_computation_running_in_review() {
-        // 過去快照へのシークは Review（計算は裏で継続）。
-        assert_eq!(playback_after_seek(1, 5, false), Playback::Review);
-        assert_eq!(playback_after_seek(0, 5, false), Playback::Review);
-        // 最新快照へのシーク・明示的なライブ復帰は Live。
-        assert_eq!(playback_after_seek(4, 5, false), Playback::Live);
-        assert_eq!(playback_after_seek(1, 5, true), Playback::Live);
-        assert_eq!(playback_after_seek(0, 1, false), Playback::Live, "快照が1点だけならライブ");
-        // Review からは P（トグル）でライブ追従へ戻る。
+    fn seek_into_past_defaults_to_paused_and_play_replays_forward() {
+        // 過去を指したら既定は停止（Paused）。計算は裏で継続。
+        assert_eq!(playback_after_seek(12.5, 20.0, false), Playback::Paused);
+        assert_eq!(playback_after_seek(10.0, 20.0, false), Playback::Paused);
+        // 表示前線への到達・明示的なライブ復帰は Live。
+        assert_eq!(playback_after_seek(20.0, 20.0, false), Playback::Live);
+        assert_eq!(playback_after_seek(12.5, 20.0, true), Playback::Live);
+        // ▶/⏸ トグル: ライブ→停止→再生→停止。計算は常に進む。
         let mut view = state();
-        view.playback = Playback::Review;
+        assert_eq!(view.playback, Playback::Live);
         view.toggle_playback();
+        assert_eq!(view.playback, Playback::Paused, "ライブで⏸ → そのフレームを凍結");
+        view.toggle_playback();
+        assert_eq!(view.playback, Playback::Replaying, "停止で▶ → その地点から再生");
+        view.toggle_playback();
+        assert_eq!(view.playback, Playback::Paused, "再生で⏸ → 再び凍結");
+        // ⏭ ライブ（go_live）で表示前線への追従に戻る。
+        view.go_live();
         assert_eq!(view.playback, Playback::Live);
         assert!(view.playback.follows_live());
-        assert!(!Playback::Review.follows_live());
         assert!(!Playback::Paused.follows_live());
-        assert_eq!(Playback::Review.label(), "過去表示");
+        assert!(!Playback::Replaying.follows_live());
+        // 粒子はライブと再生で動き、停止だけ凍結。
+        assert!(Playback::Live.moves_particles());
+        assert!(Playback::Replaying.moves_particles());
+        assert!(!Playback::Paused.moves_particles());
+        assert_eq!(Playback::Paused.label(), "停止");
+        assert_eq!(Playback::Replaying.label(), "再生");
+        // 既定の再生速度は ×1。
+        assert!((view.replay_speed - 1.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn seek_is_clamped_to_display_front_not_compute_front() {
+        // 履歴には計算前線（23 s）までの点があるが、表示前線は 20 s。
+        let timeline = seek_timeline();
+        let times = [10.0, 12.5, 15.0, 17.5, 20.0, 22.5];
+        assert_eq!(seekable_last_index(&times, 20.0), 4, "20 s 以下の最後の点");
+        // 未来側へドラッグしても表示前線（20 s）で止まる。
+        let future = UiActions { seek_fraction: Some(0.95), ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 15.0, &future, &timeline), Some(4));
+        // 次▶ を押しても前線を超えない。
+        let forward = UiActions { seek_relative: Some(1), ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 20.0, &forward, &timeline), None);
+        // seek_latest は計算前線ではなく表示前線の点を返す。
+        let latest = UiActions { seek_latest: true, ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 15.0, &latest, &timeline), Some(4));
+    }
+
+    #[test]
+    fn replay_particle_speed_follows_replay_speed_only_while_replaying() {
+        // 再生中だけ流線の見た目速度が再生速度に追従。ライブ・停止は基準×1。
+        assert_eq!(replay_particle_speed(Playback::Live, 8.0), 1.0);
+        assert_eq!(replay_particle_speed(Playback::Paused, 8.0), 1.0);
+        assert_eq!(replay_particle_speed(Playback::Replaying, 8.0), 8.0);
+        assert_eq!(replay_particle_speed(Playback::Replaying, 0.5), 0.5);
+        assert_eq!(replay_particle_speed(Playback::Replaying, -1.0), 0.0, "負値は0に丸める");
     }
 }
