@@ -666,7 +666,8 @@ fn build_ui(
     actions: &mut UiActions,
 ) {
     // タイムラインのキーボードショートカット（←/→ = ±1 スナップショット・
-    // Home = 先頭・End = 最新・P = 表示停止/再開）。
+    // Home = 先頭・End = ライブ復帰・P = 表示停止/再開）。
+    // シークは表示のみで、計算は裏で続く。
     // スライダーなどがキーボードフォーカスを持つときは奪わない。
     if !ctx.wants_keyboard_input() {
         let (delta, home, end, pause) = ctx.input(|i| {
@@ -698,7 +699,7 @@ fn build_ui(
             let accent = color32(view.mode.accent());
             ui.label(egui::RichText::new(format!("● {}", view.mode.label())).color(accent).strong().size(15.0));
             ui.separator();
-            ui.label(egui::RichText::new(format!("t = {:>6.2} s", timeline.displayed_time)).monospace().size(18.0).strong().color(CYAN));
+            ui.label(egui::RichText::new(format!("t = {:>6.2} s", timeline.displayed_time)).monospace().size(18.0).strong().color(if view.playback == Playback::Review { BLUE } else { CYAN }));
             ui.label(egui::RichText::new(format!("/ {:.0} s", timeline.max_time)).monospace().size(12.0).color(DIM));
             ui.separator();
             ui.label(egui::RichText::new(format!("step {} / {}", stats.displayed_step, stats.computed_step)).monospace().size(12.0).color(DIM));
@@ -706,14 +707,28 @@ fn build_ui(
             let fps_color = if stats.fps >= 55.0 { GREEN } else if stats.fps >= 30.0 { ORANGE } else { RED };
             ui.label(egui::RichText::new(format!("{:.0} FPS", stats.fps)).monospace().color(fps_color));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (label, color) = if view.playback == Playback::Paused {
-                    ("表示停止中", ORANGE)
-                } else if stats.finished {
+                // 計算の状態（ライブ表示中かどうかに関わらず常に進む）。
+                let (compute_label, compute_color) = if stats.finished {
                     ("完了", GREEN)
                 } else {
                     ("計算中", CYAN)
                 };
-                ui.label(egui::RichText::new(label).color(color).strong());
+                // 表示の状態。過去表示・表示停止中は計算状態と併記する。
+                let play_state = match view.playback {
+                    Playback::Paused => Some(("表示停止中", ORANGE)),
+                    Playback::Review => Some(("過去表示", BLUE)),
+                    Playback::Live => None,
+                };
+                if let Some((label, color)) = play_state {
+                    ui.label(egui::RichText::new(label).color(color).strong())
+                        .on_hover_text(if view.playback == Playback::Review {
+                            "過去のスナップショットを表示中。計算と履歴の記録は裏で続いています。End / ⏭ ライブで最新への追従に戻ります。"
+                        } else {
+                            "表示だけを凍結中。計算は裏で続いています（P / ▶ 再開で戻ります）。"
+                        });
+                    ui.label(egui::RichText::new("・").small().color(DIM));
+                }
+                ui.label(egui::RichText::new(compute_label).color(compute_color).strong());
                 ui.label(egui::RichText::new("表示のみ").small().color(DIM));
                 // 計算の進捗（計算済み / 計算予定の総時間）。
                 let fraction = timeline.computed_fraction();
@@ -751,20 +766,31 @@ fn build_ui(
     egui::TopBottomPanel::bottom("timeline").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let pause_label = if view.playback == Playback::Paused { "▶ 再開" } else { "⏸ 停止" };
-            if ui.button(pause_label).on_hover_text("表示だけを凍結します。計算は裏で続きます（キー P）。").clicked() {
+            let (pause_label, pause_hover) = match view.playback {
+                Playback::Paused => ("▶ 再開", "ライブ追従を再開します。計算は裏で続いていました（キー P）。"),
+                Playback::Review => ("▶ 再開", "過去表示からライブ追従へ戻ります。計算は裏で続いていました（キー P）。"),
+                Playback::Live => ("⏸ 停止", "表示だけを凍結します。計算は裏で続きます（キー P）。"),
+            };
+            if ui.button(pause_label).on_hover_text(pause_hover).clicked() {
                 view.toggle_playback();
             }
-            if ui.button("⏮ 先頭").on_hover_text("履歴バッファの最古時点へ戻ります（Home キー）。").clicked() {
+            if ui.button("⏮ 先頭").on_hover_text("履歴バッファの最古時点へ戻ります（Home キー）。計算は止まりません。").clicked() {
                 actions.seek_start = true;
             }
-            if ui.button("◀ 前").on_hover_text("1 スナップショット前へ（← キー）。").clicked() {
+            if ui.button("◀ 前").on_hover_text("1 スナップショット前へ（← キー）。計算は止まりません。").clicked() {
                 actions.seek_relative = Some(-1);
             }
-            if ui.button("次 ▶").on_hover_text("1 スナップショット先へ（→ キー）。").clicked() {
+            if ui.button("次 ▶").on_hover_text("1 スナップショット先へ（→ キー）。最新快照に着くとライブ追従に戻ります。").clicked() {
                 actions.seek_relative = Some(1);
             }
-            if ui.button("⏭ 最新").on_hover_text("計算済みの最新時点まで表示を進めます（End キー）。").clicked() {
+            // ライブ復帰ボタン。過去表示中は青く強調して戻り先を明示する。
+            let mut live_button = egui::Button::new("⏭ ライブ");
+            if view.playback == Playback::Review {
+                live_button = live_button
+                    .fill(BLUE.gamma_multiply(0.30))
+                    .stroke(egui::Stroke::new(1.0, BLUE));
+            }
+            if ui.add(live_button).on_hover_text("計算済みの最新時点へ進み、ライブ追従を再開します（End キー）。過去表示中も計算は止まりません。").clicked() {
                 actions.seek_latest = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -784,8 +810,17 @@ fn build_ui(
                 ui.label(egui::RichText::new(format!("{:.1} / {:.0} s", timeline.computed_time, timeline.max_time)).small().monospace().color(DIM));
             });
         });
-        timeline_widget(ui, timeline, actions);
+        timeline_widget(ui, timeline, view.playback, actions);
         ui.horizontal_wrapped(|ui| {
+            if view.playback == Playback::Review {
+                ui.label(egui::RichText::new(format!(
+                    "過去表示 t {:.1} s — 計算は継続中（t {:.1} s まで）。⏭ ライブ / End で追従復帰",
+                    timeline.displayed_time, timeline.computed_time
+                )).small().strong().color(BLUE));
+                if timeline.displayed_time < timeline.start_time {
+                    ui.label(egui::RichText::new("表示中の快照は履歴から落ちましたが、表示は続きます").small().color(DIM));
+                }
+            }
             ui.label(egui::RichText::new("シーク可能").small().strong().color(CYAN));
             ui.label(egui::RichText::new(format!("{:.1}–{:.1} s", timeline.start_time, timeline.end_time)).small().monospace().color(CYAN));
             ui.label(egui::RichText::new(format!(
@@ -834,7 +869,7 @@ fn build_ui(
             ui.separator();
             ui.label(egui::RichText::new("すべての設定は表示のみ。ソルバー・入力データは変更しません。").small().color(DIM));
             ui.label(egui::RichText::new("ショートカット（メイン窓）: 1–7 色分けモード ・ 0 湧昇解除 ・ R 全域表示 ・ B 地形のみ ・ F PNG保存 ・ P 表示停止/再開 ・ WASD+右ドラッグ カメラ").small().color(DIM));
-            ui.label(egui::RichText::new("ショートカット（このパネル）: ←/→ 1スナップショット移動 ・ Home 先頭 ・ End 最新 ・ P 表示停止/再開").small().color(DIM));
+            ui.label(egui::RichText::new("ショートカット（このパネル）: ←/→ 1スナップショット移動 ・ Home 先頭 ・ End ライブ復帰 ・ P 表示停止/再開（巻き戻しても計算は継続）").small().color(DIM));
         });
     });
 }
@@ -973,6 +1008,9 @@ fn active_filters_strip(ui: &mut egui::Ui, view: &mut ViewState) {
     if view.playback == Playback::Paused {
         chips.push(("表示停止中 → 再開".to_owned(), ORANGE, Clear::Resume));
     }
+    if view.playback == Playback::Review {
+        chips.push(("過去表示 → ライブ復帰".to_owned(), BLUE, Clear::Resume));
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("いまの表示").small().strong().color(DIM));
         if chips.is_empty() {
@@ -986,7 +1024,7 @@ fn active_filters_strip(ui: &mut egui::Ui, view: &mut ViewState) {
                 .fill(color.gamma_multiply(0.16))
                 .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.7)));
             let hover = if resume {
-                "クリックで表示を再開します（遅延キューへの追従に戻ります）。"
+                "クリックでライブ追従に戻ります（計算は裏で続いていました）。"
             } else {
                 "クリックでこの設定だけを解除します（表示のみ・他の設定は保持）。"
             };
@@ -1809,7 +1847,8 @@ fn streamline_section(ui: &mut egui::Ui, view: &mut ViewState) {
 /// 「計算前線」で、その中の明るいシアン帯（履歴バッファの窓）だけが
 /// シーク可能。未計算（暗）や履歴破棄（灰ハッチ）へドラッグしても、
 /// 離した時点で窓の端（最新／最古のスナップショット）にクランプする。
-fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiActions) {
+/// シークは表示だけの巻き戻しで、計算と履歴の記録は裏で続く。
+fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, playback: Playback, actions: &mut UiActions) {
     let track_height = 34.0;
     let label_height = 16.0;
     let (rect, response) = ui.allocate_exact_size(
@@ -1899,12 +1938,23 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiA
         egui::Stroke::NONE,
     ));
 
-    // 表示位置（シアンの線 + ノブ）。
+    // 表示位置（線 + ノブ）。過去表示中は青でライブ（シアン）と区別する。
+    // 橙の計算前線は過去表示中も進み続ける（計算は止まらない）。
+    let knob_color = if playback == Playback::Review { BLUE } else { CYAN };
     painter.line_segment(
         [egui::pos2(disp_x, track.top() + 3.0), egui::pos2(disp_x, track.bottom() - 3.0)],
-        egui::Stroke::new(2.0, CYAN),
+        egui::Stroke::new(2.0, knob_color),
     );
-    painter.circle_filled(egui::pos2(disp_x, track.center().y), 5.0, CYAN);
+    painter.circle_filled(egui::pos2(disp_x, track.center().y), 5.0, knob_color);
+    if playback == Playback::Review && disp_x > track.left() + 30.0 {
+        painter.text(
+            egui::pos2(disp_x - 7.0, track.top() + 2.0),
+            egui::Align2::RIGHT_TOP,
+            "過去",
+            egui::FontId::proportional(9.0),
+            BLUE,
+        );
+    }
 
     // ホバー / ドラッグ。ドラッグ中のノブはシーク可能範囲だけに追従し、
     // 範囲外のポインタ位置は細線で示す（クランプ先がわかる）。
@@ -1946,7 +1996,7 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiA
     if let Some((t, zone)) = hover {
         let note = match zone {
             TimelineZone::Seekable => format!(
-                "クリック / ドラッグで最近傍のスナップショットへシーク（{} step ごと）。離した時点で確定します。",
+                "クリック / ドラッグで最近傍のスナップショットへシーク（{} step ごと）。離した時点で確定します。巻き戻しても計算は裏で続きます。",
                 timeline.snapshot_interval_steps
             ),
             TimelineZone::Discarded => format!(
@@ -1989,7 +2039,7 @@ fn data_structure_section(
         (
             "②", ORANGE, "ソルバー", 
             format!("dt {:.3} s × {} step → 計算済み t {:.2} / {:.0} s", timeline.dt_seconds, stats.computed_step, timeline.computed_time, timeline.max_time),
-            "裏のスレッドが表示より先行して計算する。スライダーの橙線が計算前線。",
+            "裏のスレッドが表示より先行して計算する。タイムファインダーを巻き戻しても止まらず・戻らない。橙線が計算前線。",
         ),
         (
             "③", GREEN, "履歴バッファ",
@@ -1998,13 +2048,13 @@ fn data_structure_section(
         ),
         (
             "④", CYAN, "遅延キュー",
-            format!("{:.0} s 遅延 → 表示 t {:.2} s（step {}）", timeline.delay_seconds, timeline.displayed_time, timeline.displayed_step),
-            "計算のばらつきをならして滑らかに表示する。",
+            format!("{:.0} s 遅延 ・ {} → 表示 t {:.2} s（step {}）", timeline.delay_seconds, view.playback.label(), timeline.displayed_time, timeline.displayed_step),
+            "計算のばらつきをならして滑らかに表示する。過去表示中もキューは裏で流れ、ライブ復帰ですぐ追いつく。",
         ),
         (
             "⑤", GREEN, "生物時計",
             format!("×{:.0} 加速 ・ {:.2} 日経過 → {} JST", view.bio_time_scale, stats.bio.bio_days, bio_jst),
-            "海洋とは別の加速時計。シーク時は初期場へリセットされる。",
+            "海洋とは別の加速時計。巻き戻さない（過去表示中は凍結・ライブ復帰で続きから再開）。",
         ),
     ];
     for (num, color, name, value, note) in rows {
@@ -2016,6 +2066,6 @@ fn data_structure_section(
         ui.label(egui::RichText::new(format!("    {note}")).small().color(DIM));
     }
     ui.label(egui::RichText::new(
-        "シークするとソルバーはその快照から再開し、それ以降の履歴は破棄されます。生物場は快照に含まれないため、初期場（観測アンカー）から育て直します。",
+        "シークは表示だけの巻き戻しです。ソルバーと履歴の記録は止まらず、橙の計算前線は進み続けます。⏭ ライブ（End）で計算前線への追従に戻ります。生物場は快照に含まれないため、過去表示中は凍結され、ライブ復帰で続きから再開します。",
     ).small().color(DIM));
 }

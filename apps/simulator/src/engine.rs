@@ -234,15 +234,6 @@ impl SimulationEngine {
         self.field.clone()
     }
 
-    /// Restore a previously captured state, rebuilding GPU buffers when Metal is active.
-    pub fn restore_snapshot(&mut self, field: OceanField, step: u64, time_seconds: f64) {
-        self.field = field;
-        self.step = step;
-        self.time_seconds = time_seconds.max(0.0);
-        self.finished = self.step >= self.max_steps;
-        self.state = self.context.as_ref().map(|context| GpuOceanState::from_ocean(context, &self.field));
-    }
-
     pub fn advance(&mut self, requested_steps: usize) -> Result<()> {
         if self.finished {
             return Ok(());

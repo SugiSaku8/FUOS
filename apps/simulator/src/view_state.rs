@@ -130,6 +130,24 @@ pub enum Playback {
     Live,
     /// 表示を凍結（計算は裏で継続）。
     Paused,
+    /// 過去のスナップショットを閲覧中。計算と履歴の記録は裏で続き、
+    /// ライブ復帰（End / ⏭ ライブ）で計算前線への追従を再開する。
+    Review,
+}
+
+impl Playback {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Live => "ライブ",
+            Self::Paused => "表示停止",
+            Self::Review => "過去表示",
+        }
+    }
+
+    /// 遅延キューに追従するライブ表示かどうか。
+    pub fn follows_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
 }
 
 /// プランクトン場のデータソース。
@@ -437,7 +455,8 @@ impl ViewState {
     pub fn toggle_playback(&mut self) {
         self.playback = match self.playback {
             Playback::Live => Playback::Paused,
-            Playback::Paused => Playback::Live,
+            // 表示停止・過去表示のどちらからもライブ追従へ戻る。
+            Playback::Paused | Playback::Review => Playback::Live,
         };
     }
 
@@ -981,6 +1000,7 @@ pub enum TimelineZone {
 /// - **履歴バッファ**: `snapshot_interval_steps` ごとに保存・最大
 ///   `history_capacity` 点のリング → シーク可能窓 [`start_time`, `end_time`]。
 /// - **表示時計**: 遅延キュー（`delay_seconds`）を通った `displayed_time`。
+///   過去表示（Review）中は履歴の快照を指し、計算と履歴の記録は裏で続く。
 /// 生物時計（加速された別時計）は `PanelStats.bio` 側が持つ。
 #[derive(Clone, Debug)]
 pub struct TimelineInfo {
@@ -1067,15 +1087,17 @@ pub fn nearest_snapshot_index(times: &[f64], target: f64) -> Option<usize> {
 }
 
 /// パネル操作のうち、描画ループ側の処理が必要なアクション。
+///
+/// シーク系はすべて「表示のみ」。ソルバー・履歴は変更しない。
 #[derive(Clone, Debug, Default)]
 pub struct UiActions {
     /// シミュレーション全体 [0, max_time] の位置（0–1）へシークする。
     /// パネル側でシーク可能窓にクランプ済み。描画側も時刻に変換して
-    /// 最近傍のスナップショットへシークする。
+    /// 最近傍のスナップショットへ表示を切り替える（計算は継続）。
     pub seek_fraction: Option<f32>,
-    /// 計算済みの最新時点へ進む。
+    /// 計算済みの最新時点へ進み、ライブ追従を再開する。
     pub seek_latest: bool,
-    /// 履歴の先頭時点へ進む。
+    /// 履歴の先頭時点へ戻る（過去表示・計算は継続）。
     pub seek_start: bool,
     /// 現在表示中のスナップショットから相対移動（±1 = 1スナップショット）。
     pub seek_relative: Option<i32>,
@@ -1083,6 +1105,53 @@ pub struct UiActions {
     pub bio_reset: bool,
     /// 現在のメインビューを PNG として保存する（スライド用）。
     pub capture_png: bool,
+}
+
+/// パネルのシーク操作を履歴スナップショットの添字に解決する（表示専用）。
+///
+/// 計算と履歴は一切変更しない。計算中に巻き戻してもソルバーは進み続け、
+/// シークは「表示する快照」だけを切り替える。
+/// - `seek_latest` → 最新快照（ライブ追従への復帰）
+/// - `seek_start` → 最古快照
+/// - `seek_relative` → 表示中時刻から ±n（履歴から落ちていたら最近傍から）
+/// - `seek_fraction` → 全範囲スライダー位置 → シーク可能窓へクランプ → 最近傍
+///
+/// 移動先がない（履歴が空・相対移動が端に張り付く）場合は None。
+pub fn resolve_seek_target(
+    times: &[f64],
+    displayed_time: f64,
+    actions: &UiActions,
+    timeline: &TimelineInfo,
+) -> Option<usize> {
+    if times.is_empty() {
+        return None;
+    }
+    let last = times.len() - 1;
+    if actions.seek_latest {
+        return Some(last);
+    }
+    if actions.seek_start {
+        return Some(0);
+    }
+    if let Some(delta) = actions.seek_relative {
+        let current = nearest_snapshot_index(times, displayed_time).unwrap_or(last);
+        let target = (current as i64 + delta as i64).clamp(0, last as i64) as usize;
+        return if target != current { Some(target) } else { None };
+    }
+    actions.seek_fraction.map(|fraction| {
+        let target = timeline.clamp_to_seekable(timeline.time_at_total_fraction(fraction));
+        nearest_snapshot_index(times, target).unwrap_or(0)
+    })
+}
+
+/// シーク後の再生状態。最新快照（または明示的なライブ復帰）なら Live、
+/// それ以外なら Review（過去表示）。どちらの場合も計算は裏で継続する。
+pub fn playback_after_seek(index: usize, history_len: usize, seek_latest: bool) -> Playback {
+    if seek_latest || index + 1 >= history_len {
+        Playback::Live
+    } else {
+        Playback::Review
+    }
 }
 
 #[cfg(test)]
@@ -1679,5 +1748,74 @@ mod tests {
         assert_eq!(nearest_snapshot_index(&times, -10.0), Some(0));
         assert_eq!(nearest_snapshot_index(&times, 99.0), Some(3));
         assert_eq!(nearest_snapshot_index(&[], 1.0), None);
+    }
+
+    fn seek_timeline() -> TimelineInfo {
+        TimelineInfo {
+            history_len: 5,
+            start_time: 10.0,
+            end_time: 20.0,
+            displayed_time: 15.0,
+            max_time: 100.0,
+            delay_seconds: 3.0,
+            dt_seconds: 0.01,
+            snapshot_interval_steps: 10,
+            history_capacity: 180,
+            displayed_step: 1500,
+            computed_time: 23.0,
+            start_epoch: None,
+        }
+    }
+
+    #[test]
+    fn seek_resolution_is_display_only_and_clamps_to_window() {
+        let timeline = seek_timeline();
+        let times = [10.0, 12.5, 15.0, 17.5, 20.0];
+        // 最新へのジャンプは末尾の快照（ライブ復帰）。
+        let latest = UiActions { seek_latest: true, ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 15.0, &latest, &timeline), Some(4));
+        // 先頭へのジャンプは最古の快照。
+        let start = UiActions { seek_start: true, ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 15.0, &start, &timeline), Some(0));
+        // 相対移動は表示中時刻の最近傍から ±1。
+        let back = UiActions { seek_relative: Some(-1), ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 15.0, &back, &timeline), Some(1));
+        let forward = UiActions { seek_relative: Some(1), ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 15.0, &forward, &timeline), Some(3));
+        // 端に張り付いたら移動なし（None）。
+        assert_eq!(resolve_seek_target(&times, 20.0, &forward, &timeline), None);
+        assert_eq!(resolve_seek_target(&times, 10.0, &back, &timeline), None);
+        // 表示中の快照が履歴リングから落ちていたら最近傍（最古）から数える。
+        assert_eq!(resolve_seek_target(&times, 2.0, &forward, &timeline), Some(1));
+        // スライダー位置はシーク可能窓にクランプされて最近傍へ。
+        let future = UiActions { seek_fraction: Some(0.9), ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 15.0, &future, &timeline), Some(4), "未計算 → 最新快照");
+        let discarded = UiActions { seek_fraction: Some(0.02), ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 15.0, &discarded, &timeline), Some(0), "履歴破棄 → 最古");
+        let middle = UiActions { seek_fraction: Some(0.13), ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 15.0, &middle, &timeline), Some(1), "13 s → 12.5 s 快照");
+        // 履歴が空なら何もしない。
+        assert_eq!(resolve_seek_target(&[], 0.0, &latest, &timeline), None);
+        assert_eq!(resolve_seek_target(&times, 15.0, &UiActions::default(), &timeline), None);
+    }
+
+    #[test]
+    fn seek_into_past_keeps_computation_running_in_review() {
+        // 過去快照へのシークは Review（計算は裏で継続）。
+        assert_eq!(playback_after_seek(1, 5, false), Playback::Review);
+        assert_eq!(playback_after_seek(0, 5, false), Playback::Review);
+        // 最新快照へのシーク・明示的なライブ復帰は Live。
+        assert_eq!(playback_after_seek(4, 5, false), Playback::Live);
+        assert_eq!(playback_after_seek(1, 5, true), Playback::Live);
+        assert_eq!(playback_after_seek(0, 1, false), Playback::Live, "快照が1点だけならライブ");
+        // Review からは P（トグル）でライブ追従へ戻る。
+        let mut view = state();
+        view.playback = Playback::Review;
+        view.toggle_playback();
+        assert_eq!(view.playback, Playback::Live);
+        assert!(view.playback.follows_live());
+        assert!(!Playback::Review.follows_live());
+        assert!(!Playback::Paused.follows_live());
+        assert_eq!(Playback::Review.label(), "過去表示");
     }
 }

@@ -31,7 +31,8 @@ use crate::{
     time_finder::TimeFinder,
     view_state::{
         ChlObservationInfo, PanelStats, PlanktonSource, Playback, RiverChannelInfo, RiverInfo,
-        SurfaceSalinityStats, TimelineInfo, ViewMode, ViewState, nearest_snapshot_index,
+        SurfaceSalinityStats, TimelineInfo, ViewMode, ViewState,
+        playback_after_seek, resolve_seek_target,
     },
 };
 
@@ -44,11 +45,6 @@ struct SimulationSnapshot {
 }
 
 enum SimulationCommand {
-    Restore {
-        field: s_field::OceanField,
-        step: u64,
-        time_seconds: f64,
-    },
     Finish,
 }
 
@@ -64,14 +60,6 @@ fn simulation_worker(
         let mut should_stop = false;
         while let Ok(command) = command_rx.try_recv() {
             match command {
-                SimulationCommand::Restore {
-                    field,
-                    step,
-                    time_seconds,
-                } => {
-                    engine.restore_snapshot(field, step, time_seconds);
-                    last_publish = Instant::now() - publish_interval;
-                }
                 SimulationCommand::Finish => {
                     if let Err(error) = engine.finish_early() {
                         eprintln!("Final save error: {error:#}");
@@ -407,6 +395,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     );
     println!("[6/7] 計算スレッドと描画を分離して起動します（描画遅延3秒 / 最大100 FPS）");
     println!("      コントロールパネル: タブ（観測 / 範囲・深度 / 河川 / 解析 / 地形・保存）・ワンクリック観察（淡水プルーム / 湧昇 / プランクトン / 黒潮流速）・タイムライン");
+    println!("      タイムラインのシークは表示だけの巻き戻し（計算は裏で継続）。End / ⏭ ライブで最新へ追従復帰");
     println!("      ショートカット（メイン窓）: 1-7 観測モード / 0 湧昇解除 / B 地形のみ / F PNG保存 / R 全域 / P 表示停止");
 
     let mut last_frame = Instant::now();
@@ -493,56 +482,28 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     last_trail = view.trail_points;
                 }
 
-                // タイムラインシーク / 最新・先頭へのジャンプ / ±1 スナップショット。
-                let seek_index = if actions.seek_latest {
-                    history.len().checked_sub(1)
-                } else if actions.seek_start {
-                    Some(0)
-                } else if let Some(delta) = actions.seek_relative {
-                    // 現在表示中のスナップショットを探して相対移動する。
-                    let current = history.iter().position(|(s, _, _)| *s == displayed_step)
-                        .unwrap_or_else(|| history.len().saturating_sub(1));
-                    let target = (current as i64 + delta as i64)
-                        .clamp(0, history.len() as i64 - 1) as usize;
-                    if target != current { Some(target) } else { None }
-                } else {
-                    actions.seek_fraction.map(|fraction| {
-                        // スライダーの位置は「シミュレーション全体」の割合。
-                        // 時刻に変換してシーク可能窓にクランプし、最近傍の
-                        // スナップショットを選ぶ（未計算へは進めない）。
-                        let target = timeline.clamp_to_seekable(timeline.time_at_total_fraction(fraction));
-                        let times: Vec<f64> = history.iter().map(|(_, t, _)| *t).collect();
-                        nearest_snapshot_index(&times, target).unwrap_or(0)
-                    })
-                };
+                // タイムラインシーク = 表示だけの巻き戻し。ソルバーと履歴の記録は
+                // 裏で続き（計算前線は進み続け）、最新快照への切替・明示的な
+                // ライブ復帰（End / ⏭ ライブ）で遅延キューへの追従を再開する。
+                let history_times: Vec<f64> = history.iter().map(|(_, t, _)| *t).collect();
+                let seek_index = resolve_seek_target(&history_times, displayed_time, &actions, &timeline);
                 if let Some(index) = seek_index {
-                    if history.len() > 1 {
-                        if let Some((step, time, field)) =
-                            history.get(index).map(|(s, t, f)| (*s, *t, (*f).clone()))
-                        {
-                            history.truncate(index + 1);
-                            let _ = command_tx.send(SimulationCommand::Restore {
-                                field: field.clone(),
-                                step,
-                                time_seconds: time,
-                            });
-                            while snapshot_rx.try_recv().is_ok() {}
-                            delay_queue.clear();
-                            displayed_field = field;
-                            displayed_step = step;
-                            displayed_time = time;
-                            latest_computed_step = step;
-                            latest_computed_time = time;
-                            particles = make_particles(&active_seeds, &config, &seafloor, view.region());
-                            particles.set_max_trail_points(view.trail_points);
-                            // 生物状態は海流履歴に同期しないので、シーク時は初期化して
-                            // 新しい流場からブルームを育て直す（表示専用の診断）。
-                            bio.reset();
-                            stats.bio_history.clear();
-                            stats.bio = bio.stats();
-                            view.playback = Playback::Live;
-                            println!("Time Finder: seek to step={} t={:.3}s", step, time);
-                        }
+                    if let Some((step, time, field)) =
+                        history.get(index).map(|(s, t, f)| (*s, *t, (*f).clone()))
+                    {
+                        displayed_field = field;
+                        displayed_step = step;
+                        displayed_time = time;
+                        // 粒子はシーク先の流場で仕切り直す（表示専用）。
+                        particles = make_particles(&active_seeds, &config, &seafloor, view.region());
+                        particles.set_max_trail_points(view.trail_points);
+                        view.playback = playback_after_seek(index, history.len(), actions.seek_latest);
+                        // 生物場は快照に含まれず、巻き戻さない。過去表示中は
+                        // 一時停止し、ライブ復帰で続きから再開する（表示専用診断）。
+                        println!(
+                            "Time Finder: view step={} t={:.3}s ({} / 計算は t={:.3}s まで)",
+                            step, time, view.playback.label(), latest_computed_time
+                        );
                     }
                 }
 
@@ -616,8 +577,9 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         delay_queue.pop_front();
                     }
                 }
-                // 表示停止中はスナップショットを適用しない（計算は裏で継続）。
-                if view.playback == Playback::Live {
+                // 表示停止・過去表示中は遅延キューを適用しない（計算と履歴の
+                // 記録は裏で継続）。ライブ復帰時はキューがすぐ追いつく。
+                if view.playback.follows_live() {
                     while delay_queue
                         .front()
                         .map(|snapshot| snapshot.published_at.elapsed() >= render_delay)
@@ -647,8 +609,8 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 if !terrain_only {
                 // NPZD+Si プランクトンモデルを表示中の海流・実水温・実塩分で
                 // 進める（表示専用）。生物時間 = 実時間 × 加速倍率。
-                // 表示停止中は生物時間も止める。「衛星観測（固定）」ソースでは
-                // 時間発展させない（スナップショット表示）。
+                // 表示停止・過去表示中は生物時間も止める（巻き戻さない）。
+                // 「衛星観測（固定）」ソースでは時間発展させない（スナップショット表示）。
                 // 成長スライダーは珪藻 Vmax。鞭毛藻は既定比（×0.6）で追従させ、
                 // 「大型・速い成長 / 小型・低栄養塩に強い」の群特性を保つ。
                 bio.params.reaction.p1_vmax_per_day = view.bio_growth_per_day as f64;
@@ -661,7 +623,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 bio.params.photoacclimation = view.bio_photoacclimation;
                 if view.plankton_source != PlanktonSource::Observation
                     && view.bio_enabled
-                    && view.playback == Playback::Live
+                    && view.playback.follows_live()
                     && view.bio_time_scale > 0.0
                 {
                     let velocity = displayed_field.velocity();
@@ -691,7 +653,10 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 particles.set_plankton(&plankton_field);
                 particles.set_salinity(displayed_field.salinity().field().as_slice());
 
-                if view.playback == Playback::Live {
+                // 粒子はライブと過去表示（Review）のどちらでも動かす。
+                // 過去表示中は「その時点の流場」でトレーサーが流れる。
+                // 表示停止（Paused）だけ完全凍結（PNG 撮影用）。
+                if view.playback != Playback::Paused {
                     particles.update_styled(
                         displayed_field.velocity(),
                         temperature_slice,
@@ -850,10 +815,13 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         surface_salinity_stats(&displayed_field, &seafloor, view.region());
 
                     // NPZ 統計と表層平均 P の時系列（表示用の診断）。
+                    // 生物時間が進むライブ中だけ記録する（過去表示中は凍結）。
                     stats.bio = bio.stats();
-                    stats.bio_history.push(stats.bio.surface_mean_p);
-                    if stats.bio_history.len() > 240 {
-                        stats.bio_history.remove(0);
+                    if view.playback.follows_live() {
+                        stats.bio_history.push(stats.bio.surface_mean_p);
+                        if stats.bio_history.len() > 240 {
+                            stats.bio_history.remove(0);
+                        }
                     }
                 }
                 stats.displayed_step = displayed_step;
