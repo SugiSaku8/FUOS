@@ -27,7 +27,7 @@ use crate::{
     config::Config,
     dataset::TerrainData,
     engine::SimulationEngine,
-    history::{HistoryStore, snapshot_interval_steps},
+    history::{HistoryOptions, HistoryStore, RAM_WINDOW_MEMORY_BUDGET_BYTES, snapshot_interval_steps},
     river_channel::{self, RiverChannelFile},
     time_finder::TimeFinder,
     view_state::{
@@ -356,13 +356,28 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     let initial_step = engine.step();
     let initial_time = engine.time_seconds();
     let initial_field = engine.snapshot();
-    // 全履歴ストア: 計算開始から計算前線までの快照をすべて保持する。
-    // 古い快照を破棄しない（計算済み範囲全体を再生できる）。
-    let mut history = HistoryStore::new(&initial_field)?;
+    // 履歴 = 保存データ（チェックポイント）+ 直近 RAM バッファ。
+    // 計算エンジンは steps_per_checkpoint ごとに runs/<name>/checkpoints/ へ
+    // 保存している。過去を見たければその保存データを読み込む。
+    // RAM は直近の細快照だけで、過去はディスクが覆う（再生可能範囲は縮まない）。
+    let history_options = HistoryOptions {
+        output_root: config.output_root(),
+        run_name: config.name.clone(),
+        dt_seconds: config.simulation.dt_seconds,
+        steps_per_checkpoint: config.simulation.steps_per_checkpoint.max(1),
+        checkpoints_enabled: config.output.save_checkpoints,
+        ram_budget_bytes: RAM_WINDOW_MEMORY_BUDGET_BYTES,
+    };
+    let mut history = HistoryStore::new(&initial_field, initial_step, history_options)?;
+    // t=0 アンカー: HYCOM 初期場を固定保持（再開 run でも ⏮ 先頭は必ず t=0）。
+    let start_field = engine.initial_field().clone();
+    history.pin_start(0, 0.0, &start_field);
     history.push(initial_step, initial_time, &initial_field);
     let mut displayed_field = initial_field;
     let mut displayed_step = initial_step;
     let mut displayed_time = initial_time;
+    // 現在の表示フレームがディスクの保存データ由来か（パネルのバッジ用）。
+    let mut displayed_from_disk = false;
     let mut latest_computed_step = initial_step;
     let mut latest_computed_time = initial_time;
     let mut latest_computed_finished = engine.is_finished();
@@ -378,12 +393,16 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
             })
             .context("シミュレーション計算スレッドを起動できません")?,
     );
-    // 快照間隔は「全履歴がメモリ予算に収まる」ように自動調整（破棄なし）。
+    // 直近 RAM の快照間隔。保存が有効なら過去はディスクが覆うので細いままでよい。
+    // 保存が無効のときだけ全履歴 RAM 予算から間隔を逆算する（フォールバック）。
     let base_interval = config.simulation.steps_per_frame.max(1) as u64 * 10;
     let max_steps =
         (config.simulation.duration_seconds / config.simulation.dt_seconds as f64).ceil() as u64;
-    let snapshot_interval =
-        snapshot_interval_steps(base_interval, max_steps, history.bytes_per_entry());
+    let snapshot_interval = if config.output.save_checkpoints {
+        base_interval
+    } else {
+        snapshot_interval_steps(base_interval, max_steps, history.bytes_per_entry())
+    };
     let render_delay = Duration::from_secs(3);
     let max_vertices = seed_points.len() * ((config.render.particle_trail_points.max(96) - 1) * 2 + 6);
     let mut gpu_flow = GpuFlowMesh::with_capacity(renderer.device(), max_vertices);
@@ -400,11 +419,23 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     );
     println!("[6/7] 計算スレッドと描画を分離して起動します（描画遅延3秒 / 最大100 FPS）");
     println!("      コントロールパネル: タブ（観測 / 範囲・深度 / 河川 / 解析 / 地形・保存）・ワンクリック観察（淡水プルーム / 湧昇 / プランクトン / 黒潮流速）・タイムライン");
-    println!(
-        "      タイムライン: 全履歴保持（破棄なし）・快照 {} step ごと（≈{:.2} s）・計算済み範囲全体を再生できます",
-        snapshot_interval,
-        snapshot_interval as f64 * config.simulation.dt_seconds as f64
-    );
+    if config.output.save_checkpoints {
+        println!(
+            "      タイムライン: 過去 = 保存データ（{} step ごと ≈ {:.1} s に {} へ保存・現在 {} 点）+ 直近 RAM {} 点（≈ {:.2} s ごと）",
+            config.simulation.steps_per_checkpoint,
+            config.simulation.steps_per_checkpoint as f64 * config.simulation.dt_seconds as f64,
+            history.checkpoint_dir().display(),
+            history.checkpoint_count(),
+            history.ram_len(),
+            snapshot_interval as f64 * config.simulation.dt_seconds as f64
+        );
+    } else {
+        println!(
+            "      タイムライン: チェックポイント保存が無効 → 全期間 RAM 保持（快照 {} step ごと ≈ {:.2} s）",
+            snapshot_interval,
+            snapshot_interval as f64 * config.simulation.dt_seconds as f64
+        );
+    }
     println!("      シークは表示だけの巻き戻し（計算は裏で継続）。End / ⏭ ライブで最新へ追従復帰");
     println!("      ショートカット（メイン窓）: 1-7 観測モード / 0 湧昇解除 / B 地形のみ / F PNG保存 / R 全域 / P 表示停止");
 
@@ -472,6 +503,16 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     displayed_step,
                     computed_time: latest_computed_time,
                     start_epoch: bio_start_epoch,
+                    checkpoint_count: history.checkpoint_count(),
+                    checkpoint_interval_steps: history.checkpoint_interval_steps(),
+                    checkpoint_times: history.checkpoint_times(),
+                    checkpoint_bytes: history.checkpoint_bytes(),
+                    checkpoint_dir: history
+                        .checkpoints_enabled()
+                        .then(|| history.checkpoint_dir().display().to_string()),
+                    ram_len: history.ram_len(),
+                    ram_start_time: history.ram_start_time(),
+                    displayed_from_disk,
                 };
                 let actions = time_finder.draw(&mut view, &stats, &timeline);
 
@@ -495,16 +536,18 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 // タイムラインシーク = 表示だけの巻き戻し。ソルバーと履歴の記録は
                 // 裏で続き（計算前線は進み続け）、最新快照への切替・明示的な
                 // ライブ復帰（End / ⏭ ライブ）で遅延キューへの追従を再開する。
-                // 履歴は全期間保持なので、計算済み範囲のどこへでも戻れる。
+                // 過去は保存データ（チェックポイント）から読み込んで再生する。
                 let seek_index =
                     resolve_seek_target(history.times(), displayed_time, &actions, &timeline);
                 if let Some(index) = seek_index {
+                    let from_disk = history.is_disk(index);
                     if let (Some((step, time)), Some(field)) =
                         (history.meta(index), history.reconstruct(index))
                     {
                         displayed_field = field;
                         displayed_step = step;
                         displayed_time = time;
+                        displayed_from_disk = from_disk;
                         // 粒子はシーク先の流場で仕切り直す（表示専用）。
                         particles = make_particles(&active_seeds, &config, &seafloor, view.region());
                         particles.set_max_trail_points(view.trail_points);
@@ -512,8 +555,10 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         // 生物場は快照に含まれず、巻き戻さない。過去表示中は
                         // 一時停止し、ライブ復帰で続きから再開する（表示専用診断）。
                         println!(
-                            "Time Finder: view step={} t={:.3}s ({} / 計算は t={:.3}s まで)",
-                            step, time, view.playback.label(), latest_computed_time
+                            "Time Finder: view step={} t={:.3}s ({} / {} / 計算は t={:.3}s まで)",
+                            step, time, view.playback.label(),
+                            if from_disk { "保存データから読込" } else { "RAM" },
+                            latest_computed_time
                         );
                     }
                 }
@@ -571,7 +616,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         && snapshot.step / snapshot_interval
                             > history.last_step().map(|step| step / snapshot_interval).unwrap_or(0);
                     if should_push {
-                        // 追記のみ。古い快照は破棄しない（全履歴保持）。
+                        // 直近 RAM リングへ追記。溢れた細点はディスクの保存点が覆う。
                         history.push(snapshot.step, snapshot.time_seconds, &snapshot.field);
                     }
                     delay_queue.push_back(snapshot);
@@ -591,6 +636,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                             displayed_step = snapshot.step;
                             displayed_time = snapshot.time_seconds;
                             displayed_field = snapshot.field;
+                            displayed_from_disk = false;
                         }
                     }
                 }

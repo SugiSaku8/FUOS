@@ -60,14 +60,14 @@ fn exchange_fraction(per_cell_flow: f64, dt: f32, estuary_volume_m3: f64) -> f64
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct CheckpointMetadata {
-    format: String,
-    run_name: String,
-    step: u64,
-    simulation_time_seconds: f64,
-    dt_seconds: f32,
-    created_unix_seconds: u64,
-    state_file: String,
+pub(crate) struct CheckpointMetadata {
+    pub(crate) format: String,
+    pub(crate) run_name: String,
+    pub(crate) step: u64,
+    pub(crate) simulation_time_seconds: f64,
+    pub(crate) dt_seconds: f32,
+    pub(crate) created_unix_seconds: u64,
+    pub(crate) state_file: String,
 }
 
 pub struct SimulationEngine {
@@ -221,6 +221,10 @@ impl SimulationEngine {
 
     /// Latest CPU-side ocean field (velocity is synchronized after each step).
     pub fn field(&self) -> &OceanField { &self.field }
+
+    /// HYCOM 初期場（t=0）。チェックポイント再開 run でも変わらない。
+    /// タイムファインダーの「⏮ 先頭」アンカーに使う（表示専用）。
+    pub fn initial_field(&self) -> &OceanField { &self.initial_field }
 
     pub fn is_finished(&self) -> bool { self.finished }
 
@@ -604,9 +608,11 @@ fn minmod(a: f32, b: f32) -> f32 {
     if a * b <= 0.0 { 0.0 } else if a.abs() < b.abs() { a } else { b }
 }
 
-fn latest_checkpoint(root: &Path) -> Result<Option<(PathBuf, CheckpointMetadata)>> {
+/// 出力ルートの `checkpoints/` を走査し、有効な保存点を step 昇順で返す。
+/// タイムファインダーの履歴索引（過去 = 保存データから読み込む）にも使う。
+pub(crate) fn scan_checkpoints(root: &Path) -> Result<Vec<(PathBuf, CheckpointMetadata)>> {
     let checkpoint_root = root.join("checkpoints");
-    if !checkpoint_root.is_dir() { return Ok(None); }
+    if !checkpoint_root.is_dir() { return Ok(Vec::new()); }
     let mut candidates = Vec::new();
     for entry in fs::read_dir(&checkpoint_root)? {
         let entry = entry?;
@@ -618,10 +624,14 @@ fn latest_checkpoint(root: &Path) -> Result<Option<(PathBuf, CheckpointMetadata)
         let Ok(bytes) = fs::read(&metadata_path) else { continue; };
         let Ok(metadata) = serde_json::from_slice::<CheckpointMetadata>(&bytes) else { continue; };
         if metadata.format != "SOS-CHECKPOINT-1" || !path.join(&metadata.state_file).is_file() { continue; }
-        candidates.push((metadata.step, path, metadata));
+        candidates.push((path, metadata));
     }
-    candidates.sort_by_key(|v| v.0);
-    Ok(candidates.pop().map(|(_, path, metadata)| (path, metadata)))
+    candidates.sort_by_key(|(_, metadata)| metadata.step);
+    Ok(candidates)
+}
+
+fn latest_checkpoint(root: &Path) -> Result<Option<(PathBuf, CheckpointMetadata)>> {
+    Ok(scan_checkpoints(root)?.pop())
 }
 
 fn replace_directory(staging: &Path, destination: &Path) -> Result<()> {

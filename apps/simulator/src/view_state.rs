@@ -980,10 +980,11 @@ pub struct SurfaceSalinityStats {
 /// タイムライン上の位置の状態（全範囲スライダーのゾーン表示・ツールチップ用）。
 ///
 /// スライダーは常にシミュレーション全体 [0, max_time] を表す。
-/// 履歴は全期間保持（破棄なし）なので、計算済み範囲はまるごとシーク可能。
+/// 過去は保存データ（チェックポイント）から読み込むので、計算済み範囲は
+/// まるごとシークできる。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimelineZone {
-    /// 全履歴の中（シーク可能・過去をそのまま再生）。
+    /// 計算済み（シーク可能・過去は保存データから読み込んで再生）。
     Seekable,
     /// 計算済みだが次のスナップショット未到着（シーク不可 → 最新快照へ）。
     ComputedPending,
@@ -995,14 +996,16 @@ pub enum TimelineZone {
 ///
 /// 3つの時計の構造をパネルに明示するためのデータ:
 /// - **ソルバー時計**: `dt_seconds` × step → `computed_time`（計算済み最新）。
-/// - **全履歴**: `snapshot_interval_steps` ごとに保存・**破棄なし**。
+/// - **履歴 = 保存データ**: `checkpoint_interval_steps` ごとにディスクへ保存
+///   （`checkpoint_dir`）。過去へのシークは保存データから読み込む。
+///   RAM は直近の細バッファ（`ram_len` / `ram_start_time`）だけ。
 ///   計算開始 [`start_time`] から最新快照 [`end_time`] までまるごと再生可能。
-///   間隔は全履歴がメモリ予算（`history_bytes` で可視化）に収まるよう自動調整。
 /// - **表示時計**: 遅延キュー（`delay_seconds`）を通った `displayed_time`。
 ///   過去表示（Review）中は履歴の快照を指し、計算と履歴の記録は裏で続く。
 /// 生物時計（加速された別時計）は `PanelStats.bio` 側が持つ。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TimelineInfo {
+    /// シーク可能な点数（保存点 + 直近 RAM + t=0 アンカーの統合）。
     pub history_len: usize,
     pub start_time: f64,
     pub end_time: f64,
@@ -1011,9 +1014,9 @@ pub struct TimelineInfo {
     pub delay_seconds: f32,
     /// ソルバーの時間刻み [s]。
     pub dt_seconds: f32,
-    /// 履歴スナップショットの間隔 [ステップ]。
+    /// 直近 RAM 快照の間隔 [ステップ]。
     pub snapshot_interval_steps: u64,
-    /// 全履歴のおおよそのメモリ使用量 [bytes]（破棄なし・追記のみ）。
+    /// 履歴のおおよその RAM 使用量 [bytes]（直近リング + 読込キャッシュ）。
     pub history_bytes: u64,
     /// 表示中のステップ番号。
     pub displayed_step: u64,
@@ -1021,6 +1024,22 @@ pub struct TimelineInfo {
     pub computed_time: f64,
     /// HYCOM 快照の日付（Unix エポック秒）。日付情報なしなら None。
     pub start_epoch: Option<f64>,
+    /// 索引しているディスク保存点（チェックポイント）の数。
+    pub checkpoint_count: usize,
+    /// チェックポイントの保存間隔 [ステップ]。
+    pub checkpoint_interval_steps: u64,
+    /// 保存点の時刻一覧（タイムラインのティック表示用）。
+    pub checkpoint_times: Vec<f64>,
+    /// 保存点のディスク使用量合計 [bytes]。
+    pub checkpoint_bytes: u64,
+    /// 保存ディレクトリ（保存が無効なら None = 全期間 RAM 保持）。
+    pub checkpoint_dir: Option<String>,
+    /// 直近 RAM リングの点数。
+    pub ram_len: usize,
+    /// 直近 RAM リングの最古時刻（これより過去は保存データから読む）。
+    pub ram_start_time: Option<f64>,
+    /// 現在の表示フレームがディスクの保存データから読み込まれたものか。
+    pub displayed_from_disk: bool,
 }
 
 impl TimelineInfo {
@@ -1044,8 +1063,8 @@ impl TimelineInfo {
     }
 
     /// 時刻 t を再生可能範囲 [start_time, end_time] にクランプする。
-    /// 履歴は全期間保持なので、未計算ゾーンへのドラッグだけが
-    /// 計算前線（最新快照）にスナップする。
+    /// 過去は保存データ（チェックポイント）が覆うので、未計算ゾーンへの
+    /// ドラッグだけが計算前線（最新快照）にスナップする。
     pub fn clamp_to_seekable(&self, t: f64) -> f64 {
         let hi = self.end_time.max(self.start_time);
         t.clamp(self.start_time, hi)
@@ -1063,7 +1082,7 @@ impl TimelineInfo {
     }
 
     /// 時刻 t がスライダーのどのゾーンにあるか（ホバー説明用）。
-    /// 履歴は全期間保持なので、計算済み範囲はすべて Seekable。
+    /// 過去は保存データから読むので、計算済み範囲はすべて Seekable。
     pub fn zone_at(&self, t: f64) -> TimelineZone {
         if t <= self.end_time {
             TimelineZone::Seekable
@@ -1109,7 +1128,7 @@ pub struct UiActions {
 /// パネルのシーク操作を履歴スナップショットの添字に解決する（表示専用）。
 ///
 /// 計算と履歴は一切変更しない。計算中に巻き戻してもソルバーは進み続け、
-/// シークは「表示する快照」だけを切り替える。履歴は全期間保持。
+/// シークは「表示する快照」だけを切り替える。過去は保存データから読む。
 /// - `seek_latest` → 最新快照（ライブ追従への復帰）
 /// - `seek_start` → 最古快照（計算開始時点）
 /// - `seek_relative` → 表示中時刻から ±n（ライブ表示は快照間の時刻もあるので最近傍から）
@@ -1673,6 +1692,7 @@ mod tests {
             displayed_step: 1500,
             computed_time: 23.0,
             start_epoch: Some(1_567_630_800.0),
+            ..Default::default()
         };
         assert!((timeline.total_fraction(15.0) - 0.15).abs() < 1.0e-6);
         assert!((timeline.total_fraction(23.0) - 0.23).abs() < 1.0e-6);
@@ -1696,6 +1716,7 @@ mod tests {
             displayed_step: 1500,
             computed_time: 23.0,
             start_epoch: None,
+            ..Default::default()
         };
         // 全範囲スライダー: 右端は計算予定の総時間。履歴は全期間保持なので
         // 計算済み範囲（0–最新快照）はどこでもシークできる。
@@ -1724,6 +1745,7 @@ mod tests {
             displayed_step: 1500,
             computed_time: 23.0,
             start_epoch: None,
+            ..Default::default()
         };
         // 履歴は全期間保持。計算済み範囲はすべてシーク可能（破棄ゾーンなし）。
         assert_eq!(timeline.zone_at(0.0), TimelineZone::Seekable);
@@ -1762,6 +1784,7 @@ mod tests {
             displayed_step: 1500,
             computed_time: 23.0,
             start_epoch: None,
+            ..Default::default()
         }
     }
 

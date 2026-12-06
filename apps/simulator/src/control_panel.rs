@@ -728,6 +728,12 @@ fn build_ui(
                         });
                     ui.label(egui::RichText::new("・").small().color(DIM));
                 }
+                // 過去フレームがディスクの保存データ由来なら明示する。
+                if view.playback == Playback::Review && timeline.displayed_from_disk {
+                    ui.label(egui::RichText::new("💾 保存読込").small().strong().color(GREEN))
+                        .on_hover_text("この過去フレームはディスクの保存データ（チェックポイント）から読み込みました。RAM には常駐しません。");
+                    ui.label(egui::RichText::new("・").small().color(DIM));
+                }
                 ui.label(egui::RichText::new(compute_label).color(compute_color).strong());
                 ui.label(egui::RichText::new("表示のみ").small().color(DIM));
                 // 計算の進捗（計算済み / 計算予定の総時間）。
@@ -774,13 +780,13 @@ fn build_ui(
             if ui.button(pause_label).on_hover_text(pause_hover).clicked() {
                 view.toggle_playback();
             }
-            if ui.button("⏮ 先頭").on_hover_text("計算開始時点（t=0）へ戻ります（Home キー）。履歴は全期間保持なので必ず戻れます。計算は止まりません。").clicked() {
+            if ui.button("⏮ 先頭").on_hover_text("計算開始時点（t=0）へ戻ります（Home キー）。t=0 はアンカーとして常駐。過去は保存データから読み込みます。計算は止まりません。").clicked() {
                 actions.seek_start = true;
             }
-            if ui.button("◀ 前").on_hover_text("1 スナップショット前へ（← キー）。計算は止まりません。").clicked() {
+            if ui.button("◀ 前").on_hover_text("1 シーク点前へ（← キー）。直近は細かく、過去は保存点（チェックポイント）単位で移動します。計算は止まりません。").clicked() {
                 actions.seek_relative = Some(-1);
             }
-            if ui.button("次 ▶").on_hover_text("1 スナップショット先へ（→ キー）。最新快照に着くとライブ追従に戻ります。").clicked() {
+            if ui.button("次 ▶").on_hover_text("1 シーク点先へ（→ キー）。最新に着くとライブ追従に戻ります。計算は止まりません。").clicked() {
                 actions.seek_relative = Some(1);
             }
             // ライブ復帰ボタン。過去表示中は青く強調して戻り先を明示する。
@@ -820,13 +826,24 @@ fn build_ui(
             }
             ui.label(egui::RichText::new("再生可能").small().strong().color(CYAN));
             ui.label(egui::RichText::new(format!("{:.1}–{:.1} s", timeline.start_time, timeline.end_time)).small().monospace().color(CYAN));
-            ui.label(egui::RichText::new(format!(
-                "（履歴 {} 点 ・ 全期間保持 ・ 約 {:.2} s ごと ・ 遅延 {:.0} s）",
-                timeline.history_len,
-                timeline.snapshot_interval_steps as f64 * timeline.dt_seconds as f64,
-                timeline.delay_seconds
-            )).small().color(DIM));
-            ui.label(egui::RichText::new("暗い部分＝未計算。過去は破棄されないので、計算済みならどこへでも戻れます。").small().color(DIM));
+            if timeline.checkpoint_dir.is_some() {
+                ui.label(egui::RichText::new(format!(
+                    "（保存 {} 点 ・ ≈{:.1} s ごと ・ 直近 RAM {} 点 ・ 遅延 {:.0} s）",
+                    timeline.checkpoint_count,
+                    timeline.checkpoint_interval_steps as f64 * timeline.dt_seconds as f64,
+                    timeline.ram_len,
+                    timeline.delay_seconds
+                )).small().color(DIM));
+                ui.label(egui::RichText::new("緑ティック＝保存点。過去は保存データから読み込みます。暗い部分＝未計算。").small().color(DIM));
+            } else {
+                ui.label(egui::RichText::new(format!(
+                    "（履歴 {} 点 ・ 全期間 RAM 保持 ・ 約 {:.2} s ごと ・ 遅延 {:.0} s）",
+                    timeline.history_len,
+                    timeline.snapshot_interval_steps as f64 * timeline.dt_seconds as f64,
+                    timeline.delay_seconds
+                )).small().color(DIM));
+                ui.label(egui::RichText::new("暗い部分＝未計算。過去は破棄されないので、計算済みならどこへでも戻れます。").small().color(DIM));
+            }
         });
         egui::CollapsingHeader::new(
             egui::RichText::new("データ構造と時計（データの流れ）").small().strong().color(DIM),
@@ -1865,8 +1882,8 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, playback: Playbac
         painter.rect_filled(computed, egui::CornerRadius::same(6), ORANGE.gamma_multiply(0.07));
     }
 
-    // 再生可能範囲（全履歴・破棄なし）= 明るいシアン帯。計算開始から
-    // 最新快照までを覆い、計算が進むと右へ伸びる。表示位置まで進捗を塗る。
+    // 再生可能範囲（計算済み・過去 = 保存データ）= 明るいシアン帯。
+    // 計算開始から最新快照までを覆い、計算が進むと右へ伸びる。
     let win_l = x_of(timeline.start_time);
     let win_r = x_of(timeline.end_time).max(win_l + 2.0);
     let window = egui::Rect::from_min_max(
@@ -1880,6 +1897,30 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, playback: Playbac
         painter.rect_filled(progress, egui::CornerRadius::same(4), CYAN.gamma_multiply(0.20));
     }
     painter.rect_stroke(window, egui::CornerRadius::same(4), egui::Stroke::new(1.0, CYAN.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+
+    // 直近 RAM の細バッファ窓（シアン帯の右端の明るい部分）。
+    // これより左の過去はディスクの保存データから読み込む。
+    if let Some(ram_start) = timeline.ram_start_time {
+        let ram_l = x_of(ram_start).clamp(win_l, win_r);
+        if win_r > ram_l + 0.5 {
+            let ram_band = egui::Rect::from_min_max(
+                egui::pos2(ram_l, window.top()),
+                egui::pos2(win_r, window.bottom()),
+            );
+            painter.rect_filled(ram_band, egui::CornerRadius::same(4), CYAN.gamma_multiply(0.10));
+        }
+    }
+    // 保存点（チェックポイント）の緑ティック。過去はここから読み込む。
+    for &t in &timeline.checkpoint_times {
+        let x = x_of(t);
+        if x < win_l - 0.5 || x > win_r + 0.5 {
+            continue;
+        }
+        painter.line_segment(
+            [egui::pos2(x, track.top() + 3.0), egui::pos2(x, track.top() + 9.0)],
+            egui::Stroke::new(1.5, GREEN.gamma_multiply(0.85)),
+        );
+    }
 
     // 目盛り（10% ごと）と時刻ラベル（0 / 25 / 50 / 75 / 100%）。
     for i in 0..=10 {
@@ -1985,10 +2026,20 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, playback: Playbac
             )
         } else {
             match zone {
-                TimelineZone::Seekable => format!(
-                    "クリック / ドラッグで最近傍のスナップショットへシーク（約 {:.2} s ごと）。離した時点で確定します。巻き戻しても計算は裏で続き、過去は破棄されません。",
-                    timeline.snapshot_interval_steps as f64 * timeline.dt_seconds as f64
-                ),
+                TimelineZone::Seekable => {
+                    let in_ram = timeline.ram_start_time.map(|s| t >= s).unwrap_or(true);
+                    if timeline.checkpoint_dir.is_some() && !in_ram {
+                        format!(
+                            "過去は保存データから読み込みます（チェックポイント ≈ {:.1} s ごと・緑ティック）。クリック / ドラッグで最近傍の保存点へシーク。巻き戻しても計算は裏で続きます。",
+                            timeline.checkpoint_interval_steps as f64 * timeline.dt_seconds as f64
+                        )
+                    } else {
+                        format!(
+                            "クリック / ドラッグで最近傍のスナップショットへシーク（直近 RAM ≈ {:.2} s ごと）。離した時点で確定します。巻き戻しても計算は裏で続きます。",
+                            timeline.snapshot_interval_steps as f64 * timeline.dt_seconds as f64
+                        )
+                    }
+                }
                 TimelineZone::ComputedPending => format!(
                     "計算直後でスナップショット未到着です。離すと最新快照（{:.1} s）へシークします。",
                     timeline.end_time
@@ -2005,8 +2056,8 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, playback: Playbac
 
 /// データ構造と3つの時計の説明（ライブ値付き）。
 ///
-/// HYCOM 快照 → ソルバー → 全履歴（破棄なし）→ 遅延キュー → 表示、
-/// そして別時計の生物時間、というデータの流れを番号付きで示す。
+/// HYCOM 快照 → ソルバー → 保存データ（チェックポイント）+ 直近 RAM →
+/// 遅延キュー → 表示、そして別時計の生物時間、というデータの流れを番号付きで示す。
 fn data_structure_section(
     ui: &mut egui::Ui,
     view: &ViewState,
@@ -2018,6 +2069,38 @@ fn data_structure_section(
         None => "日付情報なし（生物時計は既定の夏の正午から）".to_owned(),
     };
     let bio_jst = date_string_from_epoch(stats.bio.bio_epoch + 9.0 * 3600.0);
+    // ③ 履歴: 保存が有効なら「過去 = 保存データから読み込む」構造を見せる。
+    let (history_name, history_value, history_note): (&str, String, String) = match &timeline.checkpoint_dir {
+        Some(dir) => (
+            "履歴 = 保存データ",
+            format!(
+                "{} step ごと（≈{:.1} s）に保存 ・ {} 点 ・ 約 {:.0} MB（ディスク） / 直近 RAM {} 点 ・ 約 {:.0} MB",
+                timeline.checkpoint_interval_steps,
+                timeline.checkpoint_interval_steps as f64 * timeline.dt_seconds as f64,
+                timeline.checkpoint_count,
+                timeline.checkpoint_bytes as f64 / (1024.0 * 1024.0),
+                timeline.ram_len,
+                timeline.history_bytes as f64 / (1024.0 * 1024.0),
+            ),
+            format!(
+                "過去へのシークは保存データ（{dir}）から読み込む。RAM は直近の細バッファだけ。シーク可能 {} 点（保存 + RAM + t=0 アンカー）。",
+                timeline.history_len
+            ),
+        ),
+        None => (
+            "全履歴 RAM（保存オフ）",
+            format!(
+                "{} step ごと（≈{:.2} s）に快照 ・ {} 点 ・ {:.1}–{:.1} s を全保持 ・ 約 {:.0} MB",
+                timeline.snapshot_interval_steps,
+                timeline.snapshot_interval_steps as f64 * timeline.dt_seconds as f64,
+                timeline.history_len,
+                timeline.start_time,
+                timeline.end_time,
+                timeline.history_bytes as f64 / (1024.0 * 1024.0),
+            ),
+            "チェックポイント保存が無効のため全期間 RAM 保持。間隔はメモリ予算に収まるよう自動調整。output.save_checkpoints=true で過去をディスク保存に切り替えられます。".to_owned(),
+        ),
+    };
     let rows: [(&str, egui::Color32, &str, String, &str); 5] = [
         (
             "①", CYAN, "入力 HYCOM 快照", epoch_text,
@@ -2029,9 +2112,7 @@ fn data_structure_section(
             "裏のスレッドが表示より先行して計算する。タイムファインダーを巻き戻しても止まらず・戻らない。橙線が計算前線。",
         ),
         (
-            "③", GREEN, "全履歴（破棄なし）",
-            format!("{} step ごと（≈{:.2} s）に快照 ・ {} 点 ・ {:.1}–{:.1} s を全保持 ・ 約 {:.0} MB", timeline.snapshot_interval_steps, timeline.snapshot_interval_steps as f64 * timeline.dt_seconds as f64, timeline.history_len, timeline.start_time, timeline.end_time, timeline.history_bytes as f64 / (1024.0 * 1024.0)),
-            "スライダーの明るいシアン帯。計算済みはすべてそのまま再生でき、何も破棄しません。間隔は全履歴がメモリ予算に収まるよう自動調整。",
+            "③", GREEN, history_name, history_value, &history_note,
         ),
         (
             "④", CYAN, "遅延キュー",
@@ -2053,6 +2134,6 @@ fn data_structure_section(
         ui.label(egui::RichText::new(format!("    {note}")).small().color(DIM));
     }
     ui.label(egui::RichText::new(
-        "シークは表示だけの巻き戻しです。ソルバーと履歴の記録は止まらず、橙の計算前線は進み続けます。⏭ ライブ（End）で計算前線への追従に戻ります。生物場は快照に含まれないため、過去表示中は凍結され、ライブ復帰で続きから再開します。",
+        "シークは表示だけの巻き戻しです。ソルバーと保存は止まらず、橙の計算前線は進み続けます。過去フレームは必要時に保存データから読み込みます（💾 保存読込）。⏭ ライブ（End）で計算前線への追従に戻ります。生物場は快照に含まれないため、過去表示中は凍結され、ライブ復帰で続きから再開します。",
     ).small().color(DIM));
 }
