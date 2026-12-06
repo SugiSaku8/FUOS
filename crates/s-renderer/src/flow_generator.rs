@@ -308,6 +308,9 @@ pub struct FlowParticleSystem {
     /// 塩分場 [z][y][x]（PSU）。粒子色分け用。
     /// 表示専用の OceanField から毎フレーム供給される。
     salinity: Option<Vec<f32>>,
+    /// プランクトン沈降速度 (m/s)。正の値で下向き沈降。
+    /// 表示専用で、物理モデルには影響しない。
+    plankton_sink_speed_mps: f64,
 }
 
 impl FlowParticleSystem {
@@ -345,6 +348,7 @@ impl FlowParticleSystem {
             options: FlowDisplayOptions::default(),
             plankton: None,
             salinity: None,
+            plankton_sink_speed_mps: 0.0,
         }
     }
 
@@ -486,6 +490,13 @@ impl FlowParticleSystem {
     /// 塩分モードで色分けする。表示専用（物理は不変）。
     pub fn set_salinity(&mut self, field: &[f32]) {
         self.salinity = Some(field.to_vec());
+    }
+
+    /// プランクトン沈降速度を設定する（m/s、正で下向き）。
+    /// 表示専用で、物理モデルには影響しない。プランクトン粒子が
+    /// 重力沈降する様子を可視化するために使う。
+    pub fn set_plankton_sink_speed(&mut self, sink_speed_mps: f64) {
+        self.plankton_sink_speed_mps = sink_speed_mps.max(0.0);
     }
 
     /// 軌跡の長さをライブ変更する。長い軌跡は先頭から切り詰める。
@@ -652,10 +663,16 @@ impl FlowParticleSystem {
 
             let start = [particle.longitude, particle.latitude, particle.depth as f64];
             // RK4 中間点がマスクセルに触れた場合はサブステップを縮めて再試行する。
+            // プランクトン沈降速度は、プランクトンモード時のみ適用する（表示専用）。
+            let sink_speed = if matches!(self.options.color_mode, FlowColorMode::Plankton) {
+                self.plankton_sink_speed_mps
+            } else {
+                0.0
+            };
             let mut accepted = None;
             let mut trial_dt = dt;
             for _ in 0..=8 {
-                if let Some(next) = integrate_rk4_boosted(velocity, start, trial_dt, time, w_scale) {
+                if let Some(next) = integrate_rk4_boosted_with_sink(velocity, start, trial_dt, time, w_scale, sink_speed) {
                     accepted = Some((next, trial_dt));
                     break;
                 }
@@ -731,6 +748,78 @@ impl FlowParticleSystem {
             particle.latitude = next_latitude;
             particle.depth = next_depth;
         }
+    }
+
+    /// 各粒子の現在位置（頭の点）だけを `FlowVertex` で返す。
+    ///
+    /// PointList パイプラインで「点」として描画するための頂点群。
+    /// 軌跡（線分）は返さず、現在位置の1点だけを返す。これにより、
+    /// プランクトン濃度で色分けされた粒子の雲を、流線ではなく
+    /// 「点の集合」として立体的に観察できる。軌道は update() 内で
+    /// RK4 積分により正確に計算されているため、点は実際の流場で
+    /// 流される（固定された格子点ではない）。
+    ///
+    /// 深度バンド・湧昇抽出・プランクトン抽出は `options` に従って
+    /// 「描画時」に適用される。色も `point_color` で軌跡点の物理量から
+    /// 計算される（プランクトンモードなら局所濃度で色分け）。
+    pub fn point_vertices(&self) -> Vec<FlowVertex> {
+        let mut vertices = Vec::new();
+        let options = &self.options;
+
+        for particle in &self.particles {
+            let Some(last) = particle.trail.last() else {
+                continue;
+            };
+            if !options.passes_geo(last.longitude, last.latitude, last.depth_m, last.w_mps)
+                || !options.passes_plankton(last.plankton_mmol)
+                || !options.passes_salinity(last.salinity_psu)
+            {
+                continue;
+            }
+            let color = self.point_color(last);
+            vertices.push(FlowVertex {
+                position: last.world,
+                color,
+            });
+        }
+
+        vertices
+    }
+
+    /// プランクトン粒子専用の頂点生成。
+    ///
+    /// 各粒子の現在位置を、**プランクトン濃度で色分け**して返す。
+    /// 現在の `color_mode` に関わらず、常に `plankton_color` を使う。
+    /// これにより、プランクトン表示がオンのときは粒子が常に
+    /// プランクトン濃度で色分けされる（流速や水温モードでも）。
+    ///
+    /// 軌道は `update()` 内の RK4 積分で正確に計算されるため、
+    /// 粒子は実際の流場で流される。深度バンド・ブルーム抽出しきい値は
+    /// `options` に従って適用される。
+    pub fn plankton_point_vertices(&self, reference_mmol: f32) -> Vec<FlowVertex> {
+        let mut vertices = Vec::new();
+        let options = &self.options;
+        let reference = reference_mmol.max(0.01);
+
+        for particle in &self.particles {
+            let Some(last) = particle.trail.last() else {
+                continue;
+            };
+            // 深度バンド・湧昇抽出・ブルーム抽出を適用
+            if !options.passes_geo(last.longitude, last.latitude, last.depth_m, last.w_mps)
+                || !options.passes_plankton(last.plankton_mmol)
+            {
+                continue;
+            }
+            // 常にプランクトン濃度で色分け（現在の color_mode に関わらず）
+            let color = crate::flow_display::plankton_color(last.plankton_mmol, reference);
+            vertices.push(FlowVertex {
+                position: last.world,
+                color,
+            });
+        }
+
+        vertices
     }
 
     /// 軌跡と現在位置のマーカーを描画用頂点に変換する。
@@ -869,11 +958,13 @@ impl FlowParticleSystem {
 /// degrees latitude/s, positive-down depth m/s]. HYCOM/SOS u and v are
 /// eastward/northward m/s; w is positive upward.
 /// `w_scale` は鉛直移動の表示強調倍率（1.0 で物理どおり）。
-fn particle_derivative(
+/// `sink_speed_mps` はプランクトン沈降速度（m/s、正で下向き）。表示専用。
+fn particle_derivative_with_sink(
     velocity: &VelocityField,
     position: [f64; 3],
     time: f64,
     w_scale: f64,
+    sink_speed_mps: f64,
 ) -> Option<[f64; 3]> {
     let [longitude, latitude, depth] = position;
     let cos_lat = latitude.to_radians().cos();
@@ -885,11 +976,24 @@ fn particle_derivative(
     if !u.is_finite() || !v.is_finite() || !w.is_finite() {
         return None;
     }
+    // 鉛直方向: -w (w は正で上向き) + sink_speed (正で下向き沈降)
+    // depth は正で下向きなので、下向き速度は depth を増加させる。
+    let vertical_speed = -w * w_scale + sink_speed_mps;
     Some([
         u / (111_320.0 * cos_lat),
         v / 110_540.0,
-        -w * w_scale,
+        vertical_speed,
     ])
+}
+
+/// 沈降速度なしのラッパー（互換性のため）。
+fn particle_derivative(
+    velocity: &VelocityField,
+    position: [f64; 3],
+    time: f64,
+    w_scale: f64,
+) -> Option<[f64; 3]> {
+    particle_derivative_with_sink(velocity, position, time, w_scale, 0.0)
 }
 
 /// Fourth-order Runge-Kutta integration in geographic coordinates.
@@ -904,6 +1008,31 @@ fn integrate_rk4(
 
 /// 鉛直移動を表示倍率 `w_scale` で強調した RK4 積分。
 /// w_scale = 1.0 なら物理どおりの軌跡。
+/// `sink_speed_mps` はプランクトン沈降速度（m/s、正で下向き）。表示専用。
+fn integrate_rk4_boosted_with_sink(
+    velocity: &VelocityField,
+    position: [f64; 3],
+    dt: f64,
+    time: f64,
+    w_scale: f64,
+    sink_speed_mps: f64,
+) -> Option<[f64; 3]> {
+    let k1 = particle_derivative_with_sink(velocity, position, time, w_scale, sink_speed_mps)?;
+    let p2 = add_scaled(position, k1, dt * 0.5);
+    let k2 = particle_derivative_with_sink(velocity, p2, time, w_scale, sink_speed_mps)?;
+    let p3 = add_scaled(position, k2, dt * 0.5);
+    let k3 = particle_derivative_with_sink(velocity, p3, time, w_scale, sink_speed_mps)?;
+    let p4 = add_scaled(position, k3, dt);
+    let k4 = particle_derivative_with_sink(velocity, p4, time, w_scale, sink_speed_mps)?;
+
+    let mut next = position;
+    for axis in 0..3 {
+        next[axis] += dt * (k1[axis] + 2.0 * k2[axis] + 2.0 * k3[axis] + k4[axis]) / 6.0;
+    }
+    next.iter().all(|value| value.is_finite()).then_some(next)
+}
+
+/// 沈降速度なしのラッパー（互換性のため）。
 fn integrate_rk4_boosted(
     velocity: &VelocityField,
     position: [f64; 3],
@@ -911,19 +1040,7 @@ fn integrate_rk4_boosted(
     time: f64,
     w_scale: f64,
 ) -> Option<[f64; 3]> {
-    let k1 = particle_derivative(velocity, position, time, w_scale)?;
-    let p2 = add_scaled(position, k1, dt * 0.5);
-    let k2 = particle_derivative(velocity, p2, time, w_scale)?;
-    let p3 = add_scaled(position, k2, dt * 0.5);
-    let k3 = particle_derivative(velocity, p3, time, w_scale)?;
-    let p4 = add_scaled(position, k3, dt);
-    let k4 = particle_derivative(velocity, p4, time, w_scale)?;
-
-    let mut next = position;
-    for axis in 0..3 {
-        next[axis] += dt * (k1[axis] + 2.0 * k2[axis] + 2.0 * k3[axis] + k4[axis]) / 6.0;
-    }
-    next.iter().all(|value| value.is_finite()).then_some(next)
+    integrate_rk4_boosted_with_sink(velocity, position, dt, time, w_scale, 0.0)
 }
 
 #[inline]

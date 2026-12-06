@@ -1602,199 +1602,61 @@ fn upwelling_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats
 
 /// 表層プランクトン（衛星観測アンカー / NPZD+Si モデル・表示専用）。
 ///
-/// データソースは「衛星観測（固定）」「観測初期化モデル」「純モデル」の3種。
-/// 衛星クロロフィル a（MODIS-Aqua, NOAA CoastWatch ERDDAP）があれば
-/// 表層初期場を実観測でアンカーする。時間発展は実水温・実塩分・
-/// 太陽光（季節・昼夜）・河川栄養塩に駆動される NPZD+Si モデル。
-/// アンカー後の時間発展はモデルであることを明記する。
+/// プランクトン粒子を3次元流速（u/v/w + 沈降）で正確に流し、
+/// 海流に乗って移動・集積する様子を観察する。焼津沖などの黒潮フロント
+/// 収束域でプランクトンがたまる様子を可視化できる。
 fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats, actions: &mut UiActions) {
-    header(ui, "プランクトン（NPZD+Si ・ 3次元 ・ 衛星観測アンカー）", |ui| {
+    header(ui, "プランクトン 3D 粒子表示", |ui| {
+        ui.label(egui::RichText::new("海流 + 沈降で流れる粒子。焼津沖などの収束域で集積します。").small().color(DIM));
+        
+        // ワンクリック設定
         let preset = egui::Button::new(
-            egui::RichText::new("▶ プランクトン 3D 観察を開始（ワンクリック設定）").strong().size(14.0).color(egui::Color32::WHITE),
+            egui::RichText::new("▶ 3D 観察を開始").strong().size(14.0).color(egui::Color32::WHITE),
         )
         .fill(GREEN.gamma_multiply(0.30))
         .stroke(egui::Stroke::new(1.0, GREEN));
-        if ui.add(preset).on_hover_text(
-            "プランクトンモード・P ボリューム表示（全層カーテン）・鉛直断面（P 背景・w 矢印）・観測初期化 NPZD+Si・時間加速を一度に設定し、全層バンドへ切り替えます。表層だけでなく亜表層・中層のブルーム、砕屑物の沈降、深層栄養塩の蓄積を立体的に観察できます。",
-        ).clicked() {
+        if ui.add(preset).clicked() {
             view.apply_plankton_preset();
         }
 
-        // データソース（観測固定 / 観測初期化 NPZ / 純 NPZ）。
-        let has_obs = stats.chl.is_some();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("データソース").small().color(DIM));
-            egui::ComboBox::from_id_salt("plankton_source")
-                .selected_text(view.plankton_source.label())
-                .show_ui(ui, |ui| {
-                    ui.add_enabled_ui(has_obs, |ui| {
-                        ui.selectable_value(&mut view.plankton_source, PlanktonSource::Observation, PlanktonSource::Observation.label())
-                            .on_hover_text(PlanktonSource::Observation.description());
-                        ui.selectable_value(&mut view.plankton_source, PlanktonSource::NpzAnchored, PlanktonSource::NpzAnchored.label())
-                            .on_hover_text(PlanktonSource::NpzAnchored.description());
-                    });
-                    ui.selectable_value(&mut view.plankton_source, PlanktonSource::Npz, PlanktonSource::Npz.label())
-                        .on_hover_text(PlanktonSource::Npz.description());
-                });
-            if view.plankton_source == PlanktonSource::Observation {
-                ui.label(egui::RichText::new("スナップショット固定").small().strong().color(CYAN));
-            }
-        });
-        ui.label(egui::RichText::new(view.plankton_source.description()).small().color(DIM));
-
-        // 観測メタ情報（読み込めた場合）。時刻・期間・アンカー率を常時表示。
-        if let Some(info) = &stats.chl {
-            ui.label(egui::RichText::new(&info.source).small().color(TEXT)).on_hover_text(&info.file);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(format!("時刻 {}", info.time)).small().monospace().color(TEXT));
-                ui.label(egui::RichText::new(format!("期間 {}", info.window)).small().monospace().color(CYAN));
-                ui.label(egui::RichText::new(format!("アンカー {:.0}%", info.anchored_fraction * 100.0)).small().monospace().color(GREEN));
-            });
-            ui.label(egui::RichText::new(format!(
-                "観測クロロフィル: 平均 {:.2} / 最大 {:.2} mg/m³（雲欠測は近傍で補完）",
-                info.mean_chl_mg_m3, info.max_chl_mg_m3
-            )).small().monospace().color(DIM));
-        } else {
-            ui.label(egui::RichText::new("観測ファイルなし（runs/<case>/observations/chl_*.csv）。純モデル値を表示します。").small().color(ORANGE));
-        }
         ui.separator();
 
-        // 生物時計と環境カップリング（実データ駆動の状態を一目で）。
-        ui.label(egui::RichText::new("環境カップリング（実データがモデルを駆動）").small().strong().color(TEXT));
-        let bio = &stats.bio;
-        let bio_jst = date_string_from_epoch(bio.bio_epoch + 9.0 * 3600.0);
-        let (day_label, day_color) = if bio.is_daytime { ("昼", ORANGE) } else { ("夜", BLUE) };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(format!("生物日時 {} JST", bio_jst)).small().monospace().color(CYAN))
-                .on_hover_text("HYCOM 快照の日付から季節・昼夜が進みます。生物時間は加速された別時計です（タイムラインの「データ構造と時計」を参照）。");
-            ui.label(egui::RichText::new(day_label).small().strong().color(day_color));
-            ui.label(egui::RichText::new(format!("海面 PAR ≈ {:.0} W/m²", bio.surface_par_w_m2)).small().monospace().color(DIM))
-                .on_hover_text("太陽幾何（緯度・年積算日・地方時）×大気透過×雲量。夜は 0 で成長もゼロ。");
+        // 表示設定（シンプルに）
+        ui.checkbox(&mut view.show_plankton_map, "粒子を表示")
+            .on_hover_text("3D流速（u/v/w）+ 沈降で流れるプランクトン粒子");
+        
+        ui.add_enabled_ui(view.show_plankton_map, |ui| {
+            ui.add(egui::Slider::new(&mut view.plankton_reference_mmol, 0.2..=5.0).text("色スケール").suffix("mmol").max_decimals(1));
+            ui.add(egui::Slider::new(&mut view.plankton_gate_mmol, 0.0..=3.0).text("ブルーム抽出").suffix("mmol").max_decimals(2));
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut view.bio_salinity_stress, "塩分耐性")
-                .on_hover_text("珪藻=海洋性（半値 14 PSU）/ 鞭毛藻=広塩性（半値 6 PSU）のロジスティック耐性。ソルバーの実塩分場を使い、プルームの淡水コアでは成長が抑制され、プルーム縁でブルームが立ちます。");
-            ui.checkbox(&mut view.bio_plume_turbidity, "プルーム濁度")
-                .on_hover_text("淡水率から河川懸濁土砂の代理として光を減衰させます。濁ったプルームコアは光制限になります。");
-            ui.checkbox(&mut view.bio_river_nutrients, "河川栄養塩の施肥")
-                .on_hover_text("河口セルの N・Si を河川濃度（平年値の仮定）へ海洋エンジンと同じ交換率で緩和します。河口の施肥 → プルーム縁のブルーム。");
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut view.bio_diurnal_light, "PAR 日周期")
-                .on_hover_text("太陽幾何から瞬間 PAR を計算し、夜は成長ゼロ。オフなら日平均 PAR を使う。");
-            ui.checkbox(&mut view.bio_photoacclimation, "光順応")
-                .on_hover_text("経験光の指数移動平均（τ≈2日）に実効 I_opt が追従。弱光に順応した群が亜表層で有利になります。");
-            ui.checkbox(&mut view.bio_benthic_return, "海底再鉱化")
-                .on_hover_text("沈降で海底に届いた有機物・珪酸殻を堆積物フラッフ層にため、温度依存で底層の N・Si へ戻します。浅い湾でも「表層生産→沈降→海底再生→湧昇で再供給」の 3次元ループが閉じます。オフで従来どおり埋没は損失。");
-        });
-        ui.label(egui::RichText::new(
-            "水温はソルバーの実場（Q10=2）。塩分は淡水プルームと連動: コアは耐性＋濁度で成長抑制、施肥されたプルーム縁でブルーム。河川タブの「河口ブルーム」ボタンで観察できます。",
-        ).small().color(DIM));
+
         ui.separator();
 
-        // NPZD+Si の時間発展（観測固定ソースでは無効）。
+        // モデルパラメータ（沈降速度が重要）
         let evolve = view.plankton_source != PlanktonSource::Observation;
         ui.add_enabled_ui(evolve, |ui| {
-            ui.checkbox(&mut view.bio_enabled, "NPZD+Si モデルを動かす");
+            ui.checkbox(&mut view.bio_enabled, "モデル有効");
             ui.add_enabled_ui(view.bio_enabled, |ui| {
-                ui.add(egui::Slider::new(&mut view.bio_time_scale, 0.0..=200_000.0).text("時間加速").suffix("×").max_decimals(0));
-                ui.add(egui::Slider::new(&mut view.bio_growth_per_day, 0.2..=4.0).text("珪藻 Vmax").suffix(" /日").max_decimals(2))
-                    .on_hover_text("珪藻の最大摂取率。微細鞭毛藻は自動で ×0.6 に追従し、「大型・速い成長 / 小型・低栄養塩に強い」の群特性を保ちます。");
-                ui.add(egui::Slider::new(&mut view.bio_grazing_per_day, 0.0..=3.0).text("摂食 Gmax").suffix(" /日").max_decimals(2));
-                ui.add(egui::Slider::new(&mut view.bio_sink_m_per_day, 0.0..=10.0).text("珪藻沈降").suffix(" m/日").max_decimals(1));
+                ui.add(egui::Slider::new(&mut view.bio_time_scale, 0.0..=200_000.0).text("加速").suffix("×").max_decimals(0));
+                ui.add(egui::Slider::new(&mut view.bio_sink_m_per_day, 0.0..=10.0).text("沈降速度").suffix("m/日").max_decimals(1))
+                    .on_hover_text("プランクトンの重力沈降速度。珪藻は1-2 m/日、微細鞭毛藻は0.1 m/日程度");
             });
         });
+
         ui.separator();
-        ui.checkbox(&mut view.show_plankton_map, "P ヒートマップを 3D 表示");
-        ui.add_enabled_ui(view.show_plankton_map, |ui| {
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut view.plankton_map_volume, false, "単一層");
-                ui.radio_value(&mut view.plankton_map_volume, true, "ボリューム（全層）");
-            });
-            if view.plankton_map_volume {
-                ui.label(egui::RichText::new("深度バンド内の全層にカーテンを敷き、ブルームを実際の深さに描きます（低濃度の水は透明）。亜表層・中層の構造も立体で見えます。").small().color(DIM));
-            } else {
-                ui.add(egui::Slider::new(&mut view.plankton_map_depth_m, 0.0..=500.0).text("マップの深さ").suffix(" m").max_decimals(0));
-            }
-        });
-        ui.add(egui::Slider::new(&mut view.plankton_reference_mmol, 0.2..=5.0).text("色スケール").suffix(" mmol/m³").max_decimals(1));
-        ui.add(egui::Slider::new(&mut view.plankton_gate_mmol, 0.0..=3.0).text("ブルーム抽出しきい値").suffix(" mmol/m³").max_decimals(2));
-        ui.separator();
-        // 統計（クロロフィル換算も併記）。換算係数はアンカーに使った
-        // 設定値（input.observations.chlorophyll.c_chl_g_g）を使う。
+
+        // 統計（簡潔に）
         let bio = &stats.bio;
-        let conversion = stats.chl.as_ref()
-            .map(|info| info.mg_to_mmol_n as f64)
-            .filter(|value| *value > 0.0)
-            .unwrap_or(CHL_MG_TO_MMOL_N);
-        let c_chl_ratio = stats.chl.as_ref()
-            .map(|info| info.c_chl_g_g)
-            .filter(|value| *value > 0.0)
-            .unwrap_or(50.0);
-        let chl_mean = bio.surface_mean_p as f64 / conversion;
-        let chl_max = bio.surface_max_p as f64 / conversion;
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(format!("表層平均 P {:.2}", bio.surface_mean_p)).small().monospace().color(GREEN));
-            ui.label(egui::RichText::new(format!("最大 {:.2}", bio.surface_max_p)).small().monospace().color(TEXT));
-            ui.label(egui::RichText::new(format!("ブルーム面積 {:.0}%", bio.bloom_fraction * 100.0)).small().monospace().color(GREEN));
-            ui.label(egui::RichText::new(format!("生物時間 {:.2} 日", bio.bio_days)).small().monospace().color(CYAN));
+            ui.label(egui::RichText::new(format!("表層 P: {:.2}", bio.surface_mean_p)).small().monospace().color(GREEN));
+            ui.label(egui::RichText::new(format!("最大: {:.2}", bio.surface_max_p)).small().monospace().color(TEXT));
+            ui.label(egui::RichText::new(format!("DCM: {:.0}m", bio.dcm_depth_m)).small().monospace().color(CYAN));
         });
-        // 群組成とケイ酸（珪藻の Si 制限が見える）。
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(format!("珪藻割合 {:.0}%", bio.surface_diatom_fraction * 100.0)).small().monospace().color(TEXT))
-                .on_hover_text("表層 P に占める珪藻の割合。高栄養塩・強光では珪藻、貧栄養・弱光・低塩分では鞭毛藻が相対的に有利。");
-            ui.label(egui::RichText::new(format!("表層 Si {:.1} mmol/m³", bio.surface_mean_si)).small().monospace().color(BLUE))
-                .on_hover_text("溶存ケイ酸。珪藻の殻形成に必要（Si:N=1.5）。枯渇すると珪藻は止まり鞭毛藻が優占。");
-            ui.label(egui::RichText::new(format!("在庫 N {:.0} / Si {:.0} kmol", bio.total_n, bio.total_si)).small().monospace().color(DIM))
-                .on_hover_text("体積重み付き総在庫。反応項は N・Si とも厳密保存ですが、開境界・沈降埋没・河川施肥で増減します。");
-        });
-        // 3次元診断: 亜表層極大（DCM）・有光層深度・堆積物フラッフ層・恒久埋没。
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(format!("DCM {:.0} m", bio.dcm_depth_m)).small().monospace().color(GREEN))
-                .on_hover_text("亜表層クロロフィル極大（層平均 P が最大の深さ）。0 = 表層が最大。光と栄養塩のトレードオフで決まる鉛直構造の指標。");
-            ui.label(egui::RichText::new(format!("有光層 {:.0} m", bio.euphotic_depth_m)).small().monospace().color(CYAN))
-                .on_hover_text("中央水柱で PAR が海面の 1% になる深さ。夜は 0。この深さ以深では成長できない。");
-            ui.label(egui::RichText::new(format!("堆積物 N {:.1} kmol", bio.sediment_n_kmol)).small().monospace().color(ORANGE))
-                .on_hover_text("海底フラッフ層にたまっている有機 N（再鉱化待ち）。沈降 → 海底再生のループの中間プール。");
-            ui.label(egui::RichText::new(format!("恒久埋没 N {:.1}", bio.buried_n_kmol)).small().monospace().color(DIM))
-                .on_hover_text("海底再鉱化で戻らず深部堆積物へ抜けた N の累計 [kmol]。これが系の正味の損失。");
-        });
-        ui.label(egui::RichText::new(format!(
-            "クロロフィル換算: 平均 {:.2} / 最大 {:.2} mg/m³（C:Chl={:.0}・Redfield 比の仮定換算）",
-            chl_mean, chl_max, c_chl_ratio
-        )).small().monospace().color(DIM));
-        // 表層平均 P のスパークライン。
-        if stats.bio_history.len() >= 2 {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(rect, egui::CornerRadius::same(4), TROUGH);
-            let max = stats.bio_history.iter().copied().fold(0.1_f32, f32::max);
-            let n = stats.bio_history.len();
-            let points: Vec<egui::Pos2> = stats.bio_history.iter().enumerate().map(|(i, &value)| {
-                let x = rect.left() + rect.width() * i as f32 / (n - 1) as f32;
-                let y = rect.bottom() - (value / max).clamp(0.0, 1.0) * (rect.height() - 4.0) - 2.0;
-                egui::pos2(x, y)
-            }).collect();
-            for pair in points.windows(2) {
-                painter.line_segment([pair[0], pair[1]], egui::Stroke::new(1.5, GREEN));
-            }
-            painter.text(egui::pos2(rect.right() - 3.0, rect.top() + 2.0), egui::Align2::RIGHT_TOP, format!("max {:.2}", max), egui::FontId::monospace(9.0), DIM);
-        }
-        // 鉛直プロファイル（P/D/N）— 3次元構造のチャート。
-        bio_profile_chart(ui, view, stats);
-        let reset_label = match view.plankton_source {
-            PlanktonSource::Npz => "生物をリセット（モデル初期値へ）",
-            _ => "生物をリセット（観測アンカーへ）",
-        };
-        if ui.button(reset_label).on_hover_text("初期場へ戻し、現在の流場からブルームを育て直します。アンカー済みなら衛星観測の初期場へ戻ります。").clicked() {
+
+        // リセットボタン
+        if ui.button("生物リセット").clicked() {
             actions.bio_reset = true;
         }
-        let note = match view.plankton_source {
-            PlanktonSource::Observation => "衛星観測スナップショット（固定）。時間発展はありません。衛星は表層のみで、以深は仮定プロファイルです。ソルバー・海流データは変更しません。",
-            PlanktonSource::NpzAnchored => "初期場は衛星観測アンカー。その後の時間発展は NPZD+Si モデル（観測ではない）。栄養塩 N・ケイ酸 Si・動物 Z・砕屑物 D はモデル値。過去表示中は生物場は凍結し、ライブ復帰で続きから再開します。",
-            PlanktonSource::Npz => "プランクトンは海流・実水温・実塩分・太陽光・河川栄養塩に駆動されるモデル値で、観測ではありません。ソルバー・入力データは変更しません。",
-        };
-        ui.label(egui::RichText::new(note).small().color(DIM));
     });
 }
 

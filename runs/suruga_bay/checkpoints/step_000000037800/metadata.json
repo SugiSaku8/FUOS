@@ -1,0 +1,9 @@
+{
+  "format": "SOS-CHECKPOINT-1",
+  "run_name": "suruga_bay",
+  "step": 37800,
+  "simulation_time_seconds": 377.9999915510416,
+  "dt_seconds": 0.01,
+  "created_unix_seconds": 1796528766,
+  "state_file": "restart.snc"
+}

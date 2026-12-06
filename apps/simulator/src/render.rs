@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use s_field::Coordinates;
 use s_renderer::{
     FlowDisplayOptions, GeoBounds, GeoConverter, GeoRegion, GpuFlowMesh, HeightMap, Renderer, SectionColor, TerrainMesh, TerrainVertex,
-    build_plankton_surface_vertices, build_plankton_volume_vertices, build_section_fill_vertices,
+    build_plankton_particle_vertices, build_section_fill_vertices,
     build_section_scalar_fill_vertices, build_section_vertices,
     camera_controller::CameraController, contour::generate_bathymetry_contours_with_scale,
     flow::{FlowVertex},
@@ -434,6 +434,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     let gpu_particle_dots = GpuFlowMesh::with_capacity(renderer.device(), seed_points.len());
     let mut gpu_section = GpuFlowMesh::with_capacity(renderer.device(), 8192);
     let mut gpu_section_fill = GpuFlowMesh::with_capacity(renderer.device(), 16384);
+    let mut gpu_plankton_particles = GpuFlowMesh::with_capacity(renderer.device(), 32768);
     let mut gpu_hotspots = GpuFlowMesh::with_capacity(renderer.device(), 4096);
     let mut camera_controller = CameraController::new();
     println!(
@@ -787,6 +788,10 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 let plankton_field = bio.p_f32();
                 particles.set_plankton(&plankton_field);
                 particles.set_salinity(displayed_field.salinity().field().as_slice());
+                // プランクトン沈降速度を設定（表示専用・m/day → m/s 変換）
+                // 珪藻: 1 m/day ≈ 1.16e-5 m/s、微細鞭毛藻: 0.1 m/day
+                // 沈降速度は表示のみで、物理モデルには影響しない
+                particles.set_plankton_sink_speed(view.bio_sink_m_per_day as f64 / 86400.0);
 
                 // 流線（トレーサー）はどの表示状態でも「表示中の流場」で流れる。
                 // 時刻停止（Paused）でもその時刻の流線が見え、流れ続ける。
@@ -881,38 +886,15 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     }
                 }
                 if view.show_plankton_map {
+                    // プランクトンを粒子（PointList）で描画。
+                    // FlowParticleSystem の粒子を RK4 で正確に流し、
+                    // 現在位置だけを点として描画する。これにより粒子が
+                    // 実際の流場で流される（固定された格子点ではない）。
+                    // 色は粒子が通過した地点のプランクトン濃度で決まる。
                     let reference = view.plankton_reference_mmol.max(0.01);
-                    if view.plankton_map_volume {
-                        // ボリューム: 深度バンド内の全層カーテン。低濃度セルは
-                        // 描かない（ブルームだけが実際の深さに浮かぶ）。
-                        // 抽出しきい値があればそれを、なければ色基準の 8% を使う。
-                        let min_visible = if view.plankton_gate_mmol > 0.0 {
-                            view.plankton_gate_mmol
-                        } else {
-                            reference * 0.08
-                        };
-                        fill_vertices.extend(build_plankton_volume_vertices(
-                            &plankton_field,
-                            &coordinates,
-                            &converter,
-                            Some(&seafloor),
-                            config.grid.terrain_vertical_scale,
-                            view.depth_band,
-                            view.region(),
-                            reference,
-                            min_visible,
-                        ));
-                    } else {
-                        fill_vertices.extend(build_plankton_surface_vertices(
-                            &plankton_field,
-                            &coordinates,
-                            &converter,
-                            Some(&seafloor),
-                            config.grid.terrain_vertical_scale,
-                            view.plankton_map_depth_m,
-                            view.region(),
-                            reference,
-                        ));
+                    let plankton_particles = particles.plankton_point_vertices(reference);
+                    if !plankton_particles.is_empty() {
+                        gpu_plankton_particles.update_vertices(renderer.device(), renderer.queue(), &plankton_particles);
                     }
                 }
                 section_fill_arg = if fill_vertices.is_empty() {
@@ -1049,8 +1031,23 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 } else {
                     None
                 };
-                let flow_arg = if terrain_only { None } else { Some(&gpu_flow) };
-                let dots_arg = if terrain_only { None } else { Some(&gpu_particle_dots) };
+                // プランクトン粒子がオンのときは、流線（トレーサーの線＋十字マーカー）を
+                // 非表示にする。プランクトン粒子自体が海流で流されるので、流線は冗長。
+                // これにより「プランクトンを押すと謎の線が出る」問題を解消する。
+                let show_flow_lines = !terrain_only
+                    && !(view.show_plankton_map && gpu_plankton_particles.vertex_count() > 0)
+                    && view.mode != ViewMode::Plankton;
+                let flow_arg = if show_flow_lines { Some(&gpu_flow) } else { None };
+                // プランクトン粒子を粒子ドットパイプラインで描画。
+                // 流線トレーサー（gpu_particle_dots）とプランクトン粒子を同じパイプラインで
+                // 描画するため、プランクトン表示がオンのときは plankton_particles を渡し、
+                // オフのときは空の gpu_particle_dots を渡す。
+                let plankton_arg = if !terrain_only && view.show_plankton_map && gpu_plankton_particles.vertex_count() > 0 {
+                    Some(&gpu_plankton_particles)
+                } else {
+                    None
+                };
+                let dots_arg = if terrain_only { None } else { plankton_arg.or(Some(&gpu_particle_dots)) };
 
                 // 河川表示（実河道オン/オフはパネルの「河川」タブで切替）。
                 let (river_lines_arg, river_fill_arg) = if view.show_river_channels {

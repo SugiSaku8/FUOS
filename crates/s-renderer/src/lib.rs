@@ -36,7 +36,7 @@ pub mod velocity_renderer;
 pub use camera::Camera;
 pub use flow_generator::{FlowGenerator, Seafloor};
 pub use flow_display::{FlowColorMode, FlowDisplayOptions, GeoRegion};
-pub use plankton::{build_plankton_surface_vertices, build_plankton_volume_vertices};
+pub use plankton::{build_plankton_surface_vertices, build_plankton_volume_vertices, build_plankton_particle_vertices};
 pub use section::{SectionAxis, SectionColor, SectionOptions, build_section_vertices, build_section_fill_vertices, build_section_scalar_fill_vertices};
 pub use upwelling::{LayerWStat, UpwellingHotspot, build_hotspot_vertices, find_hotspots, find_hotspots_within, vertical_w_profile, vertical_w_profile_within};
 pub use flow_mesh::GpuFlowMesh;

@@ -323,3 +323,125 @@ mod tests {
         assert_eq!(land.len(), 8 * 6 * 2, "central land column skipped on both layers");
     }
 }
+
+/// プランクトン場を粒子（PointList）として 3D 表示する。
+///
+/// 深度バンド内の各セルに、濃度に応じた色の粒子を配置する。
+/// `min_visible_mmol` 未満のセルは描かない（低濃度の水は透明）。
+/// 表層だけでなく亜表層・中層のブルームや沈降構造を、粒子の雲として
+/// 立体的に観察できる。四辺形カーテンと違い、粒子が海流に流されている
+/// ような動きを感じられる。
+pub fn build_plankton_particle_vertices(
+    p_field: &[f32],
+    coordinates: &Coordinates,
+    converter: &GeoConverter,
+    seafloor: Option<&Seafloor>,
+    vertical_scale: f32,
+    depth_band: (f32, f32),
+    region: GeoRegion,
+    reference_mmol: f32,
+    min_visible_mmol: f32,
+) -> Vec<FlowVertex> {
+    let mut vertices = Vec::new();
+    let nx = coordinates.width();
+    let ny = coordinates.height();
+    let nz = coordinates.depth_levels();
+    if nx < 1 || ny < 1 || nz < 1 || p_field.len() < nx * ny * nz {
+        return vertices;
+    }
+    let plane = nx * ny;
+    let vscale = if vertical_scale.is_finite() && vertical_scale > 0.0 {
+        vertical_scale
+    } else {
+        5.0
+    };
+    let (shallow, deep) = (depth_band.0.min(depth_band.1), depth_band.0.max(depth_band.1));
+    let layers: Vec<usize> = (0..nz)
+        .filter(|&z| {
+            let d = coordinates.depth()[z];
+            d >= shallow && d <= deep
+        })
+        .collect();
+    if layers.is_empty() {
+        return vertices;
+    }
+    let min_visible = min_visible_mmol.max(0.0);
+
+    for iz in layers {
+        let depth_m = coordinates.depth()[iz];
+        let y = -depth_m.max(0.0) * vscale;
+        for iy in 0..ny {
+            let Some(lat) = coordinates.latitude_at(iy) else { continue };
+            for ix in 0..nx {
+                let Some(lon) = coordinates.longitude_at(ix) else { continue };
+                if !region.contains(lon, lat) {
+                    continue;
+                }
+                if let Some(seafloor) = seafloor {
+                    if !seafloor.is_water(lon, lat, depth_m) {
+                        continue;
+                    }
+                }
+                let p = p_field[iz * plane + iy * nx + ix];
+                if !p.is_finite() || p < min_visible {
+                    continue;
+                }
+                let color = plankton_color(p, reference_mmol);
+                let position = world_point(converter, lon, lat, y);
+                vertices.push(FlowVertex { position, color });
+            }
+        }
+    }
+    vertices
+}
+
+#[cfg(test)]
+mod particle_tests {
+    use super::*;
+    use crate::coordinate::GeoBounds;
+    use s_field::Grid4D;
+
+    fn coords() -> Coordinates {
+        let grid = Grid4D::new([1, 2, 3, 3], [1.0, 100.0, 1.0, 1.0]);
+        Coordinates::new(
+            grid,
+            vec![34.0, 34.5, 35.0],
+            vec![138.0, 138.5, 139.0],
+            vec![0.0, 500.0],
+            vec![0.0],
+        )
+    }
+
+    fn converter() -> GeoConverter {
+        GeoConverter::new(GeoBounds::new(138.0, 139.0, 34.0, 35.0), 100_000.0)
+    }
+
+    fn deep_seafloor() -> Seafloor {
+        Seafloor::from_axes(&[138.0, 138.5, 139.0], &[34.0, 34.5, 35.0], &[-2000.0; 9]).unwrap()
+    }
+
+    #[test]
+    fn particle_vertices_place_one_point_per_cell() {
+        let p = vec![0.8_f32; 18];
+        let vertices = build_plankton_particle_vertices(
+            &p, &coords(), &converter(), Some(&deep_seafloor()), 5.0,
+            (0.0, 500.0), GeoRegion::full(), 1.0, 0.1,
+        );
+        // 2 層 × 9 セル = 18 頂点
+        assert_eq!(vertices.len(), 18);
+    }
+
+    #[test]
+    fn particle_vertices_exclude_low_concentration() {
+        let mut p = vec![0.05_f32; 18];
+        for i in 0..9 {
+            p[i] = 0.8; // 表層のみブルーム
+        }
+        let vertices = build_plankton_particle_vertices(
+            &p, &coords(), &converter(), Some(&deep_seafloor()), 5.0,
+            (0.0, 500.0), GeoRegion::full(), 1.0, 0.1,
+        );
+        // 表層 9 セルだけ描画
+        assert_eq!(vertices.len(), 9);
+    }
+}
