@@ -958,6 +958,22 @@ pub struct SurfaceSalinityStats {
     pub water_cells: usize,
 }
 
+/// タイムライン上の位置の状態（全範囲スライダーのゾーン表示・ツールチップ用）。
+///
+/// スライダーは常にシミュレーション全体 [0, max_time] を表し、
+/// 実際にシークできるのは履歴バッファの窓（Seekable）だけ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimelineZone {
+    /// 計算済みだが履歴リングバッファから破棄された（シーク不可 → 最古へ）。
+    Discarded,
+    /// 履歴バッファの窓内（シーク可能）。
+    Seekable,
+    /// 計算済みだが次のスナップショット未到着（シーク不可 → 最新快照へ）。
+    ComputedPending,
+    /// まだ計算していない未来（シーク不可 → 最新快照へ）。
+    Uncomputed,
+}
+
 /// タイムライン表示用の情報。
 ///
 /// 3つの時計の構造をパネルに明示するためのデータ:
@@ -989,12 +1005,6 @@ pub struct TimelineInfo {
 }
 
 impl TimelineInfo {
-    /// 履歴窓 [`start_time`, `end_time`] 内での時刻 t の位置（0–1）。
-    pub fn window_fraction(&self, t: f64) -> f32 {
-        let span = (self.end_time - self.start_time).max(1.0e-9);
-        ((t - self.start_time) / span).clamp(0.0, 1.0) as f32
-    }
-
     /// シミュレーション全体 [0, `max_time`] での時刻 t の位置（0–1）。
     pub fn total_fraction(&self, t: f64) -> f32 {
         (t / self.max_time.max(1.0e-9)).clamp(0.0, 1.0) as f32
@@ -1008,12 +1018,60 @@ impl TimelineInfo {
         }
         (t / self.dt_seconds as f64).round().max(0.0) as u64
     }
+
+    /// 計算済み最新時刻の全体進捗（0–1）。スライダーの橙前線に使う。
+    pub fn computed_fraction(&self) -> f32 {
+        self.total_fraction(self.computed_time)
+    }
+
+    /// 時刻 t をシーク可能窓 [start_time, end_time] にクランプする。
+    /// 未計算・履歴破棄ゾーンへのドラッグはここの端にスナップする。
+    pub fn clamp_to_seekable(&self, t: f64) -> f64 {
+        let hi = self.end_time.max(self.start_time);
+        t.clamp(self.start_time, hi)
+    }
+
+    /// 全範囲スライダーの位置（0–1）に対応する時刻 [s]。
+    pub fn time_at_total_fraction(&self, fraction: f32) -> f64 {
+        fraction.clamp(0.0, 1.0) as f64 * self.max_time.max(1.0e-9)
+    }
+
+    /// 目標時刻を、シーク可能窓へクランプした全範囲スライダーの
+    /// seek fraction（0–1）に変換する。
+    pub fn seek_fraction_for_time(&self, t: f64) -> f32 {
+        (self.clamp_to_seekable(t) / self.max_time.max(1.0e-9)).clamp(0.0, 1.0) as f32
+    }
+
+    /// 時刻 t がスライダーのどのゾーンにあるか（ホバー説明用）。
+    pub fn zone_at(&self, t: f64) -> TimelineZone {
+        if t < self.start_time {
+            TimelineZone::Discarded
+        } else if t <= self.end_time {
+            TimelineZone::Seekable
+        } else if t <= self.computed_time {
+            TimelineZone::ComputedPending
+        } else {
+            TimelineZone::Uncomputed
+        }
+    }
+}
+
+/// 目標時刻に最も近いスナップショットの添字（履歴が空なら None）。
+/// 同距離なら古い側の添字を返す（安定したシーク）。
+pub fn nearest_snapshot_index(times: &[f64], target: f64) -> Option<usize> {
+    times
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (**a - target).abs().total_cmp(&(**b - target).abs()))
+        .map(|(index, _)| index)
 }
 
 /// パネル操作のうち、描画ループ側の処理が必要なアクション。
 #[derive(Clone, Debug, Default)]
 pub struct UiActions {
-    /// 履歴内の位置（0–1）へシークする。
+    /// シミュレーション全体 [0, max_time] の位置（0–1）へシークする。
+    /// パネル側でシーク可能窓にクランプ済み。描画側も時刻に変換して
+    /// 最近傍のスナップショットへシークする。
     pub seek_fraction: Option<f32>,
     /// 計算済みの最新時点へ進む。
     pub seek_latest: bool,
@@ -1548,13 +1606,78 @@ mod tests {
             computed_time: 23.0,
             start_epoch: Some(1_567_630_800.0),
         };
-        assert!((timeline.window_fraction(15.0) - 0.5).abs() < 1.0e-6);
-        assert_eq!(timeline.window_fraction(5.0), 0.0, "窓より前は 0 にクランプ");
-        assert_eq!(timeline.window_fraction(25.0), 1.0, "窓より後は 1 にクランプ");
         assert!((timeline.total_fraction(15.0) - 0.15).abs() < 1.0e-6);
         assert!((timeline.total_fraction(23.0) - 0.23).abs() < 1.0e-6);
         assert_eq!(timeline.estimate_step(15.0), 1500);
         assert_eq!(timeline.estimate_step(0.005), 1); // 0.005/0.01 = 0.5 → 丸め 1
         assert_eq!(timeline.estimate_step(-1.0), 0);
+    }
+
+    #[test]
+    fn timeline_seek_clamps_to_computed_window() {
+        let timeline = TimelineInfo {
+            history_len: 12,
+            start_time: 10.0,
+            end_time: 20.0,
+            displayed_time: 15.0,
+            max_time: 100.0,
+            delay_seconds: 3.0,
+            dt_seconds: 0.01,
+            snapshot_interval_steps: 10,
+            history_capacity: 180,
+            displayed_step: 1500,
+            computed_time: 23.0,
+            start_epoch: None,
+        };
+        // 全範囲スライダー: 右端は計算予定の総時間。シークは窓内だけ。
+        assert_eq!(timeline.clamp_to_seekable(5.0), 10.0, "履歴破棄ゾーン → 最古");
+        assert_eq!(timeline.clamp_to_seekable(15.0), 15.0, "窓内はそのまま");
+        assert_eq!(timeline.clamp_to_seekable(90.0), 20.0, "未計算ゾーン → 最新快照");
+        assert!((timeline.seek_fraction_for_time(90.0) - 0.20).abs() < 1.0e-6);
+        assert!((timeline.seek_fraction_for_time(5.0) - 0.10).abs() < 1.0e-6);
+        assert!((timeline.time_at_total_fraction(0.5) - 50.0).abs() < 1.0e-9);
+        assert!((timeline.computed_fraction() - 0.23).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn timeline_zones_explain_seekability() {
+        let timeline = TimelineInfo {
+            history_len: 12,
+            start_time: 10.0,
+            end_time: 20.0,
+            displayed_time: 15.0,
+            max_time: 100.0,
+            delay_seconds: 3.0,
+            dt_seconds: 0.01,
+            snapshot_interval_steps: 10,
+            history_capacity: 180,
+            displayed_step: 1500,
+            computed_time: 23.0,
+            start_epoch: None,
+        };
+        assert_eq!(timeline.zone_at(5.0), TimelineZone::Discarded);
+        assert_eq!(timeline.zone_at(10.0), TimelineZone::Seekable);
+        assert_eq!(timeline.zone_at(20.0), TimelineZone::Seekable);
+        assert_eq!(timeline.zone_at(22.0), TimelineZone::ComputedPending);
+        assert_eq!(timeline.zone_at(50.0), TimelineZone::Uncomputed);
+        // 起動直後（窓が 0 から）には破棄ゾーンがない。
+        let mut early = timeline.clone();
+        early.start_time = 0.0;
+        early.end_time = 2.0;
+        early.computed_time = 2.5;
+        assert_eq!(early.zone_at(0.0), TimelineZone::Seekable);
+        assert_eq!(early.zone_at(2.2), TimelineZone::ComputedPending);
+        assert_eq!(early.zone_at(3.0), TimelineZone::Uncomputed);
+    }
+
+    #[test]
+    fn nearest_snapshot_index_picks_closest_time() {
+        let times = [0.0, 1.0, 2.0, 3.0];
+        assert_eq!(nearest_snapshot_index(&times, 2.4), Some(2));
+        assert_eq!(nearest_snapshot_index(&times, 2.6), Some(3));
+        assert_eq!(nearest_snapshot_index(&times, 2.5), Some(2), "同距離 → 古い側");
+        assert_eq!(nearest_snapshot_index(&times, -10.0), Some(0));
+        assert_eq!(nearest_snapshot_index(&times, 99.0), Some(3));
+        assert_eq!(nearest_snapshot_index(&[], 1.0), None);
     }
 }

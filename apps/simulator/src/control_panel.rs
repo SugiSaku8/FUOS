@@ -28,8 +28,8 @@ use s_renderer::flow_display::{
 use s_renderer::{BathymetryPalette, LandStyle, SectionAxis, SectionColor};
 
 use crate::view_state::{
-    BandPreset, PanelStats, PanelTab, PlanktonSource, Playback, RiverInfo, TimelineInfo, UiActions,
-    ViewMode, ViewState,
+    BandPreset, PanelStats, PanelTab, PlanktonSource, Playback, RiverInfo, TimelineInfo, TimelineZone,
+    UiActions, ViewMode, ViewState,
 };
 use s_bio::{CHL_MG_TO_MMOL_N, date_string_from_epoch};
 
@@ -665,20 +665,31 @@ fn build_ui(
     timeline: &TimelineInfo,
     actions: &mut UiActions,
 ) {
-    // タイムラインのキーボードショートカット（←/→ = ±1 スナップショット）。
+    // タイムラインのキーボードショートカット（←/→ = ±1 スナップショット・
+    // Home = 先頭・End = 最新・P = 表示停止/再開）。
     // スライダーなどがキーボードフォーカスを持つときは奪わない。
     if !ctx.wants_keyboard_input() {
-        let delta = ctx.input(|i| {
-            if i.key_pressed(egui::Key::ArrowLeft) {
+        let (delta, home, end, pause) = ctx.input(|i| {
+            let delta = if i.key_pressed(egui::Key::ArrowLeft) {
                 Some(-1)
             } else if i.key_pressed(egui::Key::ArrowRight) {
                 Some(1)
             } else {
                 None
-            }
+            };
+            (delta, i.key_pressed(egui::Key::Home), i.key_pressed(egui::Key::End), i.key_pressed(egui::Key::P))
         });
         if let Some(delta) = delta {
             actions.seek_relative = Some(delta);
+        }
+        if home {
+            actions.seek_start = true;
+        }
+        if end {
+            actions.seek_latest = true;
+        }
+        if pause {
+            view.toggle_playback();
         }
     }
     egui::TopBottomPanel::top("status").show(ctx, |ui| {
@@ -704,6 +715,20 @@ fn build_ui(
                 };
                 ui.label(egui::RichText::new(label).color(color).strong());
                 ui.label(egui::RichText::new("表示のみ").small().color(DIM));
+                // 計算の進捗（計算済み / 計算予定の総時間）。
+                let fraction = timeline.computed_fraction();
+                let (bar, response) = ui.allocate_exact_size(egui::vec2(70.0, 8.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar, egui::CornerRadius::same(4), TROUGH);
+                let fill_w = bar.width() * fraction;
+                if fill_w > 0.5 {
+                    let fill = egui::Rect::from_min_max(bar.min, egui::pos2(bar.left() + fill_w, bar.bottom()));
+                    ui.painter().rect_filled(fill, egui::CornerRadius::same(4), ORANGE.gamma_multiply(0.85));
+                }
+                response.on_hover_text(format!(
+                    "計算済み {:.1} / {:.0} s（タイムラインの橙線が計算前線）",
+                    timeline.computed_time, timeline.max_time
+                ));
+                ui.label(egui::RichText::new(format!("{:.0}%", fraction * 100.0)).small().monospace().color(ORANGE));
             });
         });
         ui.add_space(2.0);
@@ -719,6 +744,8 @@ fn build_ui(
         ui.add_space(2.0);
         tab_bar(ui, view, stats);
         ui.add_space(4.0);
+        active_filters_strip(ui, view);
+        ui.add_space(2.0);
     });
 
     egui::TopBottomPanel::bottom("timeline").show(ctx, |ui| {
@@ -728,7 +755,7 @@ fn build_ui(
             if ui.button(pause_label).on_hover_text("表示だけを凍結します。計算は裏で続きます（キー P）。").clicked() {
                 view.toggle_playback();
             }
-            if ui.button("⏮ 先頭").on_hover_text("履歴バッファの先頭時点へ戻ります。").clicked() {
+            if ui.button("⏮ 先頭").on_hover_text("履歴バッファの最古時点へ戻ります（Home キー）。").clicked() {
                 actions.seek_start = true;
             }
             if ui.button("◀ 前").on_hover_text("1 スナップショット前へ（← キー）。").clicked() {
@@ -737,24 +764,37 @@ fn build_ui(
             if ui.button("次 ▶").on_hover_text("1 スナップショット先へ（→ キー）。").clicked() {
                 actions.seek_relative = Some(1);
             }
-            if ui.button("⏭ 最新").on_hover_text("計算済みの最新時点まで表示を進めます。").clicked() {
+            if ui.button("⏭ 最新").on_hover_text("計算済みの最新時点まで表示を進めます（End キー）。").clicked() {
                 actions.seek_latest = true;
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let fraction = timeline.computed_fraction();
+                ui.label(egui::RichText::new(format!("計算済み {:.0}%", fraction * 100.0)).small().strong().monospace().color(ORANGE));
+                let (bar, response) = ui.allocate_exact_size(egui::vec2(90.0, 8.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar, egui::CornerRadius::same(4), TROUGH);
+                let fill_w = bar.width() * fraction;
+                if fill_w > 0.5 {
+                    let fill = egui::Rect::from_min_max(bar.min, egui::pos2(bar.left() + fill_w, bar.bottom()));
+                    ui.painter().rect_filled(fill, egui::CornerRadius::same(4), ORANGE.gamma_multiply(0.85));
+                }
+                response.on_hover_text(format!(
+                    "計算済み {:.1} / {:.0} s。スライダーの橙線が計算前線で、その先は未計算です。",
+                    timeline.computed_time, timeline.max_time
+                ));
+                ui.label(egui::RichText::new(format!("{:.1} / {:.0} s", timeline.computed_time, timeline.max_time)).small().monospace().color(DIM));
+            });
+        });
+        timeline_widget(ui, timeline, actions);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("シーク可能").small().strong().color(CYAN));
+            ui.label(egui::RichText::new(format!("{:.1}–{:.1} s", timeline.start_time, timeline.end_time)).small().monospace().color(CYAN));
             ui.label(egui::RichText::new(format!(
-                "履歴 {}/{} 点 ・ {} step ごと ・ 遅延 {:.0} s",
+                "（履歴 {}/{} 点 ・ {} step ごと ・ 遅延 {:.0} s）",
                 timeline.history_len, timeline.history_capacity,
                 timeline.snapshot_interval_steps, timeline.delay_seconds
             )).small().color(DIM));
+            ui.label(egui::RichText::new("暗い部分＝未計算 ・ 灰色＝履歴破棄。そこへドラッグしてもシーク可能範囲にスナップします。").small().color(DIM));
         });
-        timeline_widget(ui, timeline, actions);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("{:.2} s", timeline.start_time)).small().monospace().color(DIM));
-            ui.label(egui::RichText::new("シーク可能窓（履歴バッファ）").small().color(DIM));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(format!("{:.2} s", timeline.end_time)).small().monospace().color(DIM));
-            });
-        });
-        timeline_overview(ui, timeline, actions);
         egui::CollapsingHeader::new(
             egui::RichText::new("データ構造と時計（データの流れ）").small().strong().color(DIM),
         )
@@ -794,6 +834,7 @@ fn build_ui(
             ui.separator();
             ui.label(egui::RichText::new("すべての設定は表示のみ。ソルバー・入力データは変更しません。").small().color(DIM));
             ui.label(egui::RichText::new("ショートカット（メイン窓）: 1–7 色分けモード ・ 0 湧昇解除 ・ R 全域表示 ・ B 地形のみ ・ F PNG保存 ・ P 表示停止/再開 ・ WASD+右ドラッグ カメラ").small().color(DIM));
+            ui.label(egui::RichText::new("ショートカット（このパネル）: ←/→ 1スナップショット移動 ・ Home 先頭 ・ End 最新 ・ P 表示停止/再開").small().color(DIM));
         });
     });
 }
@@ -878,6 +919,93 @@ fn tab_bar(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
             .stroke(egui::Stroke::new(1.0, if selected { CYAN } else { LINE }));
             if ui.add_sized([width, 30.0], button).on_hover_text(tab.hint()).clicked() {
                 view.panel_tab = tab;
+            }
+        }
+    });
+}
+
+/// 「いまの表示」チップ: 効いている表示フィルタを可視化し、ワンクリックで個別解除。
+///
+/// 深度バンド・領域切り出し・抽出・鉛直強調などの隠れた状態を常に見せることで、
+/// 「なぜ流線が見えないのか」を防ぐ。すべて表示専用で、ソルバーは不変。
+fn active_filters_strip(ui: &mut egui::Ui, view: &mut ViewState) {
+    #[derive(Clone, Copy)]
+    enum Clear {
+        Band,
+        Region,
+        UpGate,
+        SalGate,
+        BioGate,
+        Boost,
+        Section,
+        Terrain,
+        Fraction,
+        Resume,
+    }
+    let mut chips: Vec<(String, egui::Color32, Clear)> = Vec::new();
+    if view.depth_band.0 > 0.5 || view.depth_band.1 < view.max_depth_m - 0.5 {
+        chips.push((format!("深度 {:.0}–{:.0} m", view.depth_band.0, view.depth_band.1), CYAN, Clear::Band));
+    }
+    if view.region_active() {
+        chips.push(("領域切り出し".to_owned(), CYAN, Clear::Region));
+    }
+    if view.gate_mm_s > 0.0 {
+        chips.push((format!("湧昇抽出 ≥{:.1} mm/s", view.gate_mm_s), ORANGE, Clear::UpGate));
+    }
+    if view.salinity_gate_psu > 0.0 {
+        chips.push((format!("淡水抽出 ≤{:.1} PSU", view.salinity_gate_psu), BLUE, Clear::SalGate));
+    }
+    if view.plankton_gate_mmol > 0.0 {
+        chips.push((format!("ブルーム抽出 ≥{:.2}", view.plankton_gate_mmol), GREEN, Clear::BioGate));
+    }
+    if view.vertical_boost > 1.01 {
+        chips.push((format!("鉛直強調 ×{:.0}", view.vertical_boost), ORANGE, Clear::Boost));
+    }
+    if view.section.enabled {
+        chips.push(("断面".to_owned(), CYAN, Clear::Section));
+    }
+    if view.bathymetry.enabled {
+        chips.push(("地形のみ".to_owned(), BLUE, Clear::Terrain));
+    }
+    if view.flow_fraction < 0.999 {
+        chips.push((format!("流線 {:.0}%", view.flow_fraction * 100.0), CYAN, Clear::Fraction));
+    }
+    if view.playback == Playback::Paused {
+        chips.push(("表示停止中 → 再開".to_owned(), ORANGE, Clear::Resume));
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("いまの表示").small().strong().color(DIM));
+        if chips.is_empty() {
+            ui.label(egui::RichText::new("全域 ・ 全層 ・ フィルタなし（標準表示）").small().color(DIM));
+            return;
+        }
+        for (label, color, clear) in chips {
+            let resume = matches!(clear, Clear::Resume);
+            let text = if resume { label } else { format!("{label} ×") };
+            let button = egui::Button::new(egui::RichText::new(text).small().color(TEXT))
+                .fill(color.gamma_multiply(0.16))
+                .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.7)));
+            let hover = if resume {
+                "クリックで表示を再開します（遅延キューへの追従に戻ります）。"
+            } else {
+                "クリックでこの設定だけを解除します（表示のみ・他の設定は保持）。"
+            };
+            if ui.add(button).on_hover_text(hover).clicked() {
+                match clear {
+                    Clear::Band => view.apply_band_preset(BandPreset::All),
+                    Clear::Region => view.reset_region(),
+                    Clear::UpGate => {
+                        view.gate_mm_s = 0.0;
+                        view.upward_only = false;
+                    }
+                    Clear::SalGate => view.salinity_gate_psu = 0.0,
+                    Clear::BioGate => view.plankton_gate_mmol = 0.0,
+                    Clear::Boost => view.vertical_boost = 1.0,
+                    Clear::Section => view.section.enabled = false,
+                    Clear::Terrain => view.set_bathymetry_enabled(false),
+                    Clear::Fraction => view.set_fraction(1.0),
+                    Clear::Resume => view.playback = Playback::Live,
+                }
             }
         }
     });
@@ -1675,111 +1803,167 @@ fn streamline_section(ui: &mut egui::Ui, view: &mut ViewState) {
     });
 }
 
+/// 全範囲タイムライン（右端 = 計算する時間全体）。
+///
+/// スライダーは常にシミュレーション全体 [0, max_time] を表す。橙の線が
+/// 「計算前線」で、その中の明るいシアン帯（履歴バッファの窓）だけが
+/// シーク可能。未計算（暗）や履歴破棄（灰ハッチ）へドラッグしても、
+/// 離した時点で窓の端（最新／最古のスナップショット）にクランプする。
 fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiActions) {
-    // ドラッグ中の時刻表示用
-    let mut hover_time: Option<f64> = None;
-
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click_and_drag());
+    let track_height = 34.0;
+    let label_height = 16.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), track_height + label_height),
+        egui::Sense::click_and_drag(),
+    );
+    let track = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), track_height));
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(6), TROUGH);
+    let x_of = |t: f64| track.left() + track.width() * timeline.total_fraction(t);
+
+    // 下地 = 未計算の未来（暗）。計算前線までは薄い橙を敷く。
+    painter.rect_filled(track, egui::CornerRadius::same(6), TROUGH);
+    let computed_x = x_of(timeline.computed_time);
+    if computed_x > track.left() + 0.5 {
+        let computed = egui::Rect::from_min_max(track.min, egui::pos2(computed_x, track.bottom()));
+        painter.rect_filled(computed, egui::CornerRadius::same(6), ORANGE.gamma_multiply(0.07));
+    }
+
+    // 履歴破棄ゾーン（計算済みだがリングバッファから落ちた）= 灰ハッチ。
+    let win_l = x_of(timeline.start_time);
+    let win_r = x_of(timeline.end_time).max(win_l + 2.0);
+    if win_l > track.left() + 0.5 {
+        let discarded = egui::Rect::from_min_max(track.min, egui::pos2(win_l, track.bottom()));
+        painter.rect_filled(discarded, egui::CornerRadius::same(6), egui::Color32::from_rgb(26, 32, 40));
+        let hatch = egui::Stroke::new(1.0, LINE.gamma_multiply(0.7));
+        let mut x = discarded.left() + 4.0;
+        while x < discarded.right() - 2.0 {
+            painter.line_segment(
+                [egui::pos2(x, track.bottom() - 3.0), egui::pos2((x + 7.0).min(discarded.right() - 1.0), track.top() + 3.0)],
+                hatch,
+            );
+            x += 12.0;
+        }
+    }
+
+    // シーク可能窓（履歴バッファ）= 明るいシアン帯。表示位置まで進捗を塗る。
+    let window = egui::Rect::from_min_max(
+        egui::pos2(win_l, track.top() + 2.0),
+        egui::pos2(win_r, track.bottom() - 2.0),
+    );
+    painter.rect_filled(window, egui::CornerRadius::same(4), CYAN.gamma_multiply(0.14));
+    let disp_x = x_of(timeline.displayed_time).clamp(win_l, win_r);
+    if disp_x > win_l + 0.5 {
+        let progress = egui::Rect::from_min_max(window.min, egui::pos2(disp_x, window.bottom()));
+        painter.rect_filled(progress, egui::CornerRadius::same(4), CYAN.gamma_multiply(0.20));
+    }
+    painter.rect_stroke(window, egui::CornerRadius::same(4), egui::Stroke::new(1.0, CYAN.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+
+    // 目盛り（10% ごと）と時刻ラベル（0 / 25 / 50 / 75 / 100%）。
     for i in 0..=10 {
-        let x = rect.left() + rect.width() * i as f32 / 10.0;
+        let x = track.left() + track.width() * i as f32 / 10.0;
         let major = i % 5 == 0;
         painter.line_segment(
-            [egui::pos2(x, rect.bottom() - if major { 10.0 } else { 7.0 }), egui::pos2(x, rect.bottom() - 2.0)],
+            [egui::pos2(x, track.bottom() - if major { 10.0 } else { 7.0 }), egui::pos2(x, track.bottom() - 2.0)],
             egui::Stroke::new(1.0, if major { DIM } else { LINE }),
         );
     }
-    let span = (timeline.end_time - timeline.start_time).max(1.0e-9);
-    let frac = timeline.window_fraction(timeline.displayed_time);
-    let fill = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + rect.width() * frac, rect.bottom()));
-    painter.rect_filled(fill, egui::CornerRadius::same(6), CYAN.gamma_multiply(0.22));
-    let cx = rect.left() + rect.width() * frac;
-    painter.line_segment([egui::pos2(cx, rect.top() + 3.0), egui::pos2(cx, rect.bottom() - 3.0)], egui::Stroke::new(2.0, CYAN));
-    painter.circle_filled(egui::pos2(cx, rect.center().y), 5.0, CYAN);
-    // 右端 = 履歴の最新（計算済み最新スナップショット）。
-    painter.line_segment(
-        [egui::pos2(rect.right() - 1.5, rect.top() + 3.0), egui::pos2(rect.right() - 1.5, rect.bottom() - 3.0)],
-        egui::Stroke::new(2.0, GREEN.gamma_multiply(0.7)),
-    );
+    for (frac, align) in [
+        (0.0_f32, egui::Align2::LEFT_TOP),
+        (0.25, egui::Align2::CENTER_TOP),
+        (0.5, egui::Align2::CENTER_TOP),
+        (0.75, egui::Align2::CENTER_TOP),
+        (1.0, egui::Align2::RIGHT_TOP),
+    ] {
+        painter.text(
+            egui::pos2(track.left() + track.width() * frac, track.bottom() + 2.0),
+            align,
+            format!("{:.0} s", timeline.max_time * frac as f64),
+            egui::FontId::monospace(10.0),
+            DIM,
+        );
+    }
 
+    // 計算前線（橙の線 + 旗）。この先は未計算。
+    painter.line_segment(
+        [egui::pos2(computed_x, track.top() + 2.0), egui::pos2(computed_x, track.bottom() - 2.0)],
+        egui::Stroke::new(2.0, ORANGE),
+    );
+    let flag_dir = if computed_x > track.right() - 9.0 { -1.0 } else { 1.0 };
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(computed_x, track.top() + 2.0),
+            egui::pos2(computed_x + 7.0 * flag_dir, track.top() + 5.0),
+            egui::pos2(computed_x, track.top() + 8.0),
+        ],
+        ORANGE,
+        egui::Stroke::NONE,
+    ));
+
+    // 表示位置（シアンの線 + ノブ）。
+    painter.line_segment(
+        [egui::pos2(disp_x, track.top() + 3.0), egui::pos2(disp_x, track.bottom() - 3.0)],
+        egui::Stroke::new(2.0, CYAN),
+    );
+    painter.circle_filled(egui::pos2(disp_x, track.center().y), 5.0, CYAN);
+
+    // ホバー / ドラッグ。ドラッグ中のノブはシーク可能範囲だけに追従し、
+    // 範囲外のポインタ位置は細線で示す（クランプ先がわかる）。
+    let mut hover: Option<(f64, TimelineZone)> = None;
     if response.dragged() || response.hovered() {
         if let Some(p) = response.interact_pointer_pos() {
-            let gx = p.x.clamp(rect.left(), rect.right());
-            let hover_frac = ((gx - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            hover_time = Some(timeline.start_time + hover_frac as f64 * span);
-
+            let px = p.x.clamp(track.left(), track.right());
+            let frac = ((px - track.left()) / track.width()).clamp(0.0, 1.0);
+            let t = timeline.time_at_total_fraction(frac);
+            let zone = timeline.zone_at(t);
+            hover = Some((t, zone));
             if response.dragged() {
-                painter.line_segment([egui::pos2(gx, rect.top() + 3.0), egui::pos2(gx, rect.bottom() - 3.0)], egui::Stroke::new(2.0, ORANGE));
+                let gx = x_of(timeline.clamp_to_seekable(t));
+                let knob = if zone == TimelineZone::Seekable { CYAN } else { ORANGE };
+                painter.line_segment([egui::pos2(gx, track.top() + 3.0), egui::pos2(gx, track.bottom() - 3.0)], egui::Stroke::new(2.0, knob));
+                painter.circle_stroke(egui::pos2(gx, track.center().y), 7.0, egui::Stroke::new(2.0, knob));
+                if zone != TimelineZone::Seekable {
+                    painter.line_segment([egui::pos2(px, track.top() + 3.0), egui::pos2(px, track.bottom() - 3.0)], egui::Stroke::new(1.0, DIM));
+                }
             } else {
-                painter.line_segment([egui::pos2(gx, rect.top() + 3.0), egui::pos2(gx, rect.bottom() - 3.0)], egui::Stroke::new(1.0, CYAN.gamma_multiply(0.5)));
+                painter.line_segment([egui::pos2(px, track.top() + 3.0), egui::pos2(px, track.bottom() - 3.0)], egui::Stroke::new(1.0, CYAN.gamma_multiply(0.5)));
             }
         }
     }
-
     if response.hovered() {
-        painter.rect_stroke(rect, egui::CornerRadius::same(6), egui::Stroke::new(1.0, CYAN.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+        painter.rect_stroke(track, egui::CornerRadius::same(6), egui::Stroke::new(1.0, CYAN.gamma_multiply(0.5)), egui::StrokeKind::Inside);
     }
 
+    // シークはクリック / ドラッグ解放で確定。目標時刻はシーク可能窓にクランプ。
     if response.clicked() || response.drag_stopped() {
         if let Some(p) = response.interact_pointer_pos() {
-            actions.seek_fraction = Some(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
+            let frac = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            let t = timeline.time_at_total_fraction(frac);
+            actions.seek_fraction = Some(timeline.seek_fraction_for_time(t));
         }
     }
 
-    // ホバー位置の時刻とステップ概算をツールチップで表示。
-    if let Some(time) = hover_time {
-        response.on_hover_text(format!(
-            "t ≈ {:.2} s ・ step ≈ {}\nクリック / ドラッグで最近傍のスナップショットへシーク（{} step ごと）",
-            time, timeline.estimate_step(time), timeline.snapshot_interval_steps
-        ));
+    // ホバーのツールチップ: 時刻・step 概算・ゾーンの説明（なぜクランプされるか）。
+    if let Some((t, zone)) = hover {
+        let note = match zone {
+            TimelineZone::Seekable => format!(
+                "クリック / ドラッグで最近傍のスナップショットへシーク（{} step ごと）。離した時点で確定します。",
+                timeline.snapshot_interval_steps
+            ),
+            TimelineZone::Discarded => format!(
+                "履歴は破棄済みです（リングバッファ最大 {} 点）。離すと最古（{:.1} s）へシークします。",
+                timeline.history_capacity, timeline.start_time
+            ),
+            TimelineZone::ComputedPending => format!(
+                "計算直後でスナップショット未到着です。離すと最新快照（{:.1} s）へシークします。",
+                timeline.end_time
+            ),
+            TimelineZone::Uncomputed => format!(
+                "未計算です（計算は {:.1} / {:.0} s まで）。離すと最新快照へシークします。",
+                timeline.computed_time, timeline.max_time
+            ),
+        };
+        response.on_hover_text(format!("t ≈ {:.2} s ・ step ≈ {}\n{}", t, timeline.estimate_step(t), note));
     }
-}
-
-/// シミュレーション全体のミニマップ（データ構造の可視化）。
-///
-/// 全範囲 [0, max_time] の上に履歴バッファの窓（シーク可能範囲）を
-/// 明るい帯で重ね、表示位置（シアン）と計算済み最新（橙）を描く。
-/// 「履歴は全体の一部しか保持しないリングバッファ」であることを
-/// 一目で伝える。クリックで窓内の対応時刻へシークする。
-fn timeline_overview(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiActions) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::click());
-    let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(4), TROUGH);
-    // 履歴バッファの窓（シーク可能範囲）。
-    let x0 = rect.left() + rect.width() * timeline.total_fraction(timeline.start_time);
-    let x1 = rect.left() + rect.width() * timeline.total_fraction(timeline.end_time);
-    let window = egui::Rect::from_min_max(
-        egui::pos2(x0, rect.top() + 2.0),
-        egui::pos2(x1.max(x0 + 2.0), rect.bottom() - 2.0),
-    );
-    painter.rect_filled(window, egui::CornerRadius::same(3), CYAN.gamma_multiply(0.18));
-    painter.rect_stroke(window, egui::CornerRadius::same(3), egui::Stroke::new(1.0, CYAN.gamma_multiply(0.5)), egui::StrokeKind::Inside);
-    // 表示位置（シアン線）と計算済み最新（橙丸）。
-    let dx = rect.left() + rect.width() * timeline.total_fraction(timeline.displayed_time);
-    painter.line_segment([egui::pos2(dx, rect.top() + 1.0), egui::pos2(dx, rect.bottom() - 1.0)], egui::Stroke::new(2.0, CYAN));
-    let cx = rect.left() + rect.width() * timeline.total_fraction(timeline.computed_time);
-    painter.circle_filled(egui::pos2(cx, rect.center().y), 3.0, ORANGE);
-
-    if response.clicked() {
-        if let Some(p) = response.interact_pointer_pos() {
-            let t = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * timeline.max_time;
-            // 窓の外をクリックしたら窓の端（先頭/最新）へスナップ。
-            actions.seek_fraction = Some(timeline.window_fraction(t));
-        }
-    }
-    response.on_hover_text(format!(
-        "シミュレーション全体 0–{:.0} s。明るい帯 = 履歴バッファ（シーク可能・最大 {} 点で古い点から破棄）。\nシアン線 = 表示位置 ・ 橙丸 = 計算済み最新（{:.1} s）。クリックで窓内へジャンプ。",
-        timeline.max_time, timeline.history_capacity, timeline.computed_time
-    ));
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("0 s").small().monospace().color(DIM));
-        ui.label(egui::RichText::new("シミュレーション全体").small().color(DIM));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(format!("{:.0} s", timeline.max_time)).small().monospace().color(DIM));
-            ui.label(egui::RichText::new(format!("● 計算済み {:.1} s", timeline.computed_time)).small().monospace().color(ORANGE));
-        });
-    });
 }
 
 /// データ構造と3つの時計の説明（ライブ値付き）。
@@ -1805,12 +1989,12 @@ fn data_structure_section(
         (
             "②", ORANGE, "ソルバー", 
             format!("dt {:.3} s × {} step → 計算済み t {:.2} / {:.0} s", timeline.dt_seconds, stats.computed_step, timeline.computed_time, timeline.max_time),
-            "裏のスレッドが表示より先行して計算する。",
+            "裏のスレッドが表示より先行して計算する。スライダーの橙線が計算前線。",
         ),
         (
             "③", GREEN, "履歴バッファ",
             format!("{} step ごとに快照 ・ リング最大 {} 点 → 現在 {} 点（{:.1}–{:.1} s）", timeline.snapshot_interval_steps, timeline.history_capacity, timeline.history_len, timeline.start_time, timeline.end_time),
-            "タイムラインでシークできる範囲。古い点から破棄される。",
+            "スライダーの明るいシアン帯。全体は 0 → 総時間だが、シークできるのはこの窓だけ。",
         ),
         (
             "④", CYAN, "遅延キュー",

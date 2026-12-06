@@ -31,7 +31,7 @@ use crate::{
     time_finder::TimeFinder,
     view_state::{
         ChlObservationInfo, PanelStats, PlanktonSource, Playback, RiverChannelInfo, RiverInfo,
-        SurfaceSalinityStats, TimelineInfo, ViewMode, ViewState,
+        SurfaceSalinityStats, TimelineInfo, ViewMode, ViewState, nearest_snapshot_index,
     },
 };
 
@@ -507,7 +507,12 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     if target != current { Some(target) } else { None }
                 } else {
                     actions.seek_fraction.map(|fraction| {
-                        ((history.len().saturating_sub(1)) as f64 * fraction as f64).round() as usize
+                        // スライダーの位置は「シミュレーション全体」の割合。
+                        // 時刻に変換してシーク可能窓にクランプし、最近傍の
+                        // スナップショットを選ぶ（未計算へは進めない）。
+                        let target = timeline.clamp_to_seekable(timeline.time_at_total_fraction(fraction));
+                        let times: Vec<f64> = history.iter().map(|(_, t, _)| *t).collect();
+                        nearest_snapshot_index(&times, target).unwrap_or(0)
                     })
                 };
                 if let Some(index) = seek_index {
