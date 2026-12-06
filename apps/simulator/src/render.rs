@@ -168,6 +168,43 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     );
     let bio_len = bio_grid.len();
     let mut bio = BioModel::new(bio_grid, BioParams::default());
+    // 生物時計の基準を HYCOM 快照の日付に合わせる（季節・PAR 日周期が
+    // 実日付から進む）。日付情報がなければ s-bio の既定（夏の正午）。
+    let bio_start_epoch = config.input.netcdf.as_ref()
+        .and_then(|n| n.hycom_time.as_deref())
+        .and_then(crate::river_series::parse_iso8601_to_epoch);
+    if let Some(epoch) = bio_start_epoch {
+        bio.set_start_epoch(epoch);
+        println!(
+            "[プランクトン] 生物時計の基準: {} UTC（HYCOM 快照の日付・季節と昼夜が実日付から進む）",
+            s_bio::date_string_from_epoch(epoch)
+        );
+    }
+    // 河川栄養塩ソース（表示専用の診断モデルへの N・Si 施肥）。
+    // 海洋エンジンと同じ河口マッピング・交換率 f = Q·dt/V_est を使う。
+    // 濃度は設定ファイルの平年値（仮定）。ソルバーには影響しない。
+    let river_nutrient_sources: Vec<s_bio::RiverNutrientSource> = config.simulation.rivers.iter()
+        .filter(|river| river.enabled)
+        .filter_map(|river| {
+            let cells = bio.river_cells(river.longitude, river.latitude, river.spread_cells, river.depth_layers);
+            if cells.is_empty() {
+                return None;
+            }
+            Some(s_bio::RiverNutrientSource {
+                flow_per_cell_m3_s: river.flow_m3_s / cells.len() as f64,
+                cells,
+                nitrate_mmol_m3: river.nitrate_mmol_m3,
+                silicate_mmol_m3: river.silicate_mmol_m3,
+                estuary_volume_m3: river.estuary_volume_m3,
+            })
+        })
+        .collect();
+    if !river_nutrient_sources.is_empty() {
+        println!(
+            "[プランクトン] 河川栄養塩の施肥: {} 河川（N・Si は平年値の仮定・表示専用）",
+            river_nutrient_sources.len()
+        );
+    }
     // 表層 P の初期場を衛星クロロフィル観測でアンカーする（表示専用）。
     // 取得・読み込みは HYCOM と同じく設定ファイル駆動:
     // input.observations.chlorophyll.file（明示パス）→ runs/<case>/observations/chl_*.csv。
@@ -259,6 +296,8 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     let mut last_plankton_source = view.plankton_source;
 
     let mut history: VecDeque<(u64, f64, s_field::OceanField)> = VecDeque::new();
+    // 履歴リングバッファの容量（パネルのデータ構造表示と共有）。
+    const HISTORY_CAPACITY: usize = 180;
 
     let terrain_mesh = TerrainMesh::from_heightmap_with_scale(
         &heightmap,
@@ -428,6 +467,12 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     displayed_time,
                     max_time: config.simulation.duration_seconds.max(1.0),
                     delay_seconds: render_delay.as_secs_f32(),
+                    dt_seconds: config.simulation.dt_seconds,
+                    snapshot_interval_steps: snapshot_interval,
+                    history_capacity: HISTORY_CAPACITY,
+                    displayed_step,
+                    computed_time: latest_computed_time,
+                    start_epoch: bio_start_epoch,
                 };
                 let actions = time_finder.draw(&mut view, &stats, &timeline);
 
@@ -448,11 +493,18 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     last_trail = view.trail_points;
                 }
 
-                // タイムラインシーク / 最新・先頭へのジャンプ。
+                // タイムラインシーク / 最新・先頭へのジャンプ / ±1 スナップショット。
                 let seek_index = if actions.seek_latest {
                     history.len().checked_sub(1)
                 } else if actions.seek_start {
                     Some(0)
+                } else if let Some(delta) = actions.seek_relative {
+                    // 現在表示中のスナップショットを探して相対移動する。
+                    let current = history.iter().position(|(s, _, _)| *s == displayed_step)
+                        .unwrap_or_else(|| history.len().saturating_sub(1));
+                    let target = (current as i64 + delta as i64)
+                        .clamp(0, history.len() as i64 - 1) as usize;
+                    if target != current { Some(target) } else { None }
                 } else {
                     actions.seek_fraction.map(|fraction| {
                         ((history.len().saturating_sub(1)) as f64 * fraction as f64).round() as usize
@@ -550,7 +602,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                             snapshot.time_seconds,
                             snapshot.field.clone(),
                         ));
-                        while history.len() > 180 {
+                        while history.len() > HISTORY_CAPACITY {
                             history.pop_front();
                         }
                     }
@@ -588,13 +640,20 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 let mut section_fill_arg: Option<&GpuFlowMesh> = None;
                 let mut hotspot_arg: Option<&GpuFlowMesh> = None;
                 if !terrain_only {
-                // NPZ プランクトンモデルを表示中の海流で進める（表示専用）。
-                // 生物時間 = 実時間 × 加速倍率。表示停止中は生物時間も止める。
-                // 「衛星観測（固定）」ソースでは時間発展させない（スナップショット表示）。
+                // NPZD+Si プランクトンモデルを表示中の海流・実水温・実塩分で
+                // 進める（表示専用）。生物時間 = 実時間 × 加速倍率。
+                // 表示停止中は生物時間も止める。「衛星観測（固定）」ソースでは
+                // 時間発展させない（スナップショット表示）。
+                // 成長スライダーは珪藻 Vmax。鞭毛藻は既定比（×0.6）で追従させ、
+                // 「大型・速い成長 / 小型・低栄養塩に強い」の群特性を保つ。
                 bio.params.reaction.p1_vmax_per_day = view.bio_growth_per_day as f64;
-                bio.params.reaction.p2_vmax_per_day = view.bio_growth_per_day as f64;
+                bio.params.reaction.p2_vmax_per_day = view.bio_growth_per_day as f64 * 0.6;
                 bio.params.reaction.gmax_per_day = view.bio_grazing_per_day as f64;
                 bio.params.sink_m_per_day = view.bio_sink_m_per_day as f64;
+                bio.params.reaction.salinity_stress = view.bio_salinity_stress;
+                bio.params.plume_turbidity = view.bio_plume_turbidity;
+                bio.params.diurnal_light = view.bio_diurnal_light;
+                bio.params.photoacclimation = view.bio_photoacclimation;
                 if view.plankton_source != PlanktonSource::Observation
                     && view.bio_enabled
                     && view.playback == Playback::Live
@@ -606,14 +665,21 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         velocity.v().as_slice(),
                         velocity.w().as_slice(),
                     );
-                    if us.len() == bio_len && vs.len() == bio_len && ws.len() == bio_len {
+                    let salinity_slice = displayed_field.salinity().field().as_slice();
+                    if us.len() == bio_len && vs.len() == bio_len && ws.len() == bio_len
+                        && temperature_slice.len() == bio_len && salinity_slice.len() == bio_len
+                    {
                         for i in 0..bio_len {
                             bio_u[i] = us[i] as f64;
                             bio_v[i] = vs[i] as f64;
                             bio_w[i] = ws[i] as f64;
                         }
                         let dt_bio = wall_dt.min(0.05) as f64 * view.bio_time_scale as f64;
-                        bio.step(dt_bio, &bio_u, &bio_v, &bio_w);
+                        // 河川施肥 → 反応・移流（実 T/S 駆動）の順で進める。
+                        if view.bio_river_nutrients {
+                            bio.apply_river_nutrients(dt_bio, &river_nutrient_sources);
+                        }
+                        bio.step_with_env(dt_bio, &bio_u, &bio_v, &bio_w, temperature_slice, salinity_slice);
                     }
                 }
                 let plankton_field = bio.p_f32();

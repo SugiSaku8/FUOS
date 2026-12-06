@@ -50,7 +50,7 @@ impl ViewMode {
             Self::Upwelling => "鉛直流 w で色分けします（暖色=上昇 / 寒色=下降）。深海から上がる湧昇の観察用。",
             Self::Speed => "水平流速の大きさで色分けします（青=遅い → 赤=速い）。",
             Self::Origin => "粒子の起源深度で色分けします（黄=浅い起源 / 紫=深い起源）。深い起源の水が浅い層に見えれば湧昇の証拠です。",
-            Self::Plankton => "植物プランクトン濃度で色分けします（暗青緑=少ない → 黄緑=ブルーム）。衛星クロロフィル観測があれば初期場は観測アンカー（以深は仮定プロファイル）。時間発展は NPZ モデルです。",
+            Self::Plankton => "植物プランクトン濃度で色分けします（暗青緑=少ない → 黄緑=ブルーム）。衛星クロロフィル観測があれば初期場は観測アンカー（以深は仮定プロファイル）。時間発展は NPZD+Si モデル（実水温・実塩分・太陽光・河川栄養塩に駆動）です。",
             Self::Salinity => "塩分濃度で色分けします（青=淡水 / 赤=高塩分）。河川流入による淡水プルームの拡散を観察します。",
         }
     }
@@ -155,8 +155,8 @@ impl PlanktonSource {
     pub fn description(self) -> &'static str {
         match self {
             Self::Observation => "衛星クロロフィル観測のスナップショットをそのまま表示します。時間発展はありません。表層のみ観測で、以深は仮定プロファイルです。",
-            Self::NpzAnchored => "初期場は衛星クロロフィル観測でアンカー。その後の時間発展は NPZD モデル（観測ではない）。栄養塩 N・動物プランクトン Z・砕屑物 D はモデル値です。",
-            Self::Npz => "観測を使わない純粋な NPZD モデル値です。湧昇→栄養塩供給→ブルームの過程をゼロから育てます。",
+            Self::NpzAnchored => "初期場は衛星クロロフィル観測でアンカー。その後の時間発展は NPZD+Si モデル（観測ではない）。栄養塩 N・ケイ酸 Si・動物プランクトン Z・砕屑物 D はモデル値です。",
+            Self::Npz => "観測を使わない純粋な NPZD+Si モデル値です。湧昇→栄養塩供給→ブルームの過程をゼロから育てます。",
         }
     }
 }
@@ -289,7 +289,7 @@ pub struct ViewState {
     pub bio_enabled: bool,
     /// 生物時間の加速倍率（実時間 1 秒あたりの生物秒）。0 で生物時間停止。
     pub bio_time_scale: f32,
-    /// 植物プランクトン最大摂取率 Vmax [/day]。
+    /// 珪藻の最大摂取率 Vmax [/day]。微細鞭毛藻は自動で ×0.6。
     pub bio_growth_per_day: f32,
     /// 動物プランクトン最大摂食率 Gmax [/day]。
     pub bio_grazing_per_day: f32,
@@ -311,6 +311,17 @@ pub struct ViewState {
     pub salinity_gate_psu: f32,
     /// 陸地に実河道（OSM 中心線）を描く。オフなら河口ビーコンのみ。
     pub show_river_channels: bool,
+    // ---- プランクトン × 環境カップリング（表示専用の診断モデル） ----
+    /// 塩分耐性（珪藻=海洋性・鞭毛藻=広塩性）を有効にする。
+    pub bio_salinity_stress: bool,
+    /// 淡水プルームの濁度による光減衰を有効にする。
+    pub bio_plume_turbidity: bool,
+    /// PAR の日周期（地方時・夜は成長ゼロ）を有効にする。
+    pub bio_diurnal_light: bool,
+    /// 光順応（実効 I_opt が経験光に追従）を有効にする。
+    pub bio_photoacclimation: bool,
+    /// 河川栄養塩（N・Si）の河口施肥を有効にする。
+    pub bio_river_nutrients: bool,
 }
 
 impl ViewState {
@@ -358,7 +369,7 @@ impl ViewState {
             plankton_source: PlanktonSource::NpzAnchored,
             bio_enabled: true,
             bio_time_scale: 20_000.0,
-            bio_growth_per_day: 1.6,
+            bio_growth_per_day: 2.0,
             bio_grazing_per_day: 0.9,
             bio_sink_m_per_day: 1.0,
             show_plankton_map: false,
@@ -369,6 +380,11 @@ impl ViewState {
             salinity_max_psu: 34.5,
             salinity_gate_psu: 0.0,
             show_river_channels: true,
+            bio_salinity_stress: true,
+            bio_plume_turbidity: true,
+            bio_diurnal_light: true,
+            bio_photoacclimation: true,
+            bio_river_nutrients: true,
         }
     }
 
@@ -628,6 +644,18 @@ impl ViewState {
         self.set_region(longitude - 0.18, longitude + 0.18, latitude - 0.15, latitude + 0.15);
     }
 
+    /// 河口のブルーム（河川施肥 × プランクトン）を観察するプリセット。
+    ///
+    /// プランクトン観察設定に加えて表示領域を河口周辺に切り出し、
+    /// 河川栄養塩の施肥を有効にする。河口の施肥 → プルーム縁での
+    /// ブルーム（塩分耐性で珪藻は淡水コアを避ける）を観察する。
+    pub fn apply_estuary_bloom_preset(&mut self, longitude: f64, latitude: f64) {
+        self.apply_plankton_preset();
+        self.set_region(longitude - 0.18, longitude + 0.18, latitude - 0.15, latitude + 0.15);
+        self.bio_river_nutrients = true;
+        self.panel_tab = PanelTab::Analysis;
+    }
+
     /// 黒潮・流速観察のワンクリックプリセット（すべて表示のみ）。
     /// 流速モード＋表層バンド＋黒潮が見やすい基準流速に設定する。
     pub fn apply_speed_preset(&mut self) {
@@ -865,6 +893,10 @@ pub struct RiverInfo {
     pub flow_m3_s: f64,
     pub temperature_c: f64,
     pub salinity_psu: f64,
+    /// 河川の硝酸塩濃度 [mmol N/m³]（平年値の仮定・表示専用施肥）。
+    pub nitrate_mmol_m3: f64,
+    /// 河川の溶存ケイ酸濃度 [mmol Si/m³]（平年値の仮定）。
+    pub silicate_mmol_m3: f64,
     pub depth_layers: usize,
     pub source: RiverSource,
     /// 実河道データ（OSM）の概要。未取得・未照合なら None。
@@ -889,6 +921,8 @@ impl RiverInfo {
             flow_m3_s: cfg.flow_m3_s,
             temperature_c: cfg.temperature_c,
             salinity_psu: cfg.salinity_psu,
+            nitrate_mmol_m3: cfg.nitrate_mmol_m3,
+            silicate_mmol_m3: cfg.silicate_mmol_m3,
             depth_layers: cfg.depth_layers,
             source,
             channel: None,
@@ -925,6 +959,13 @@ pub struct SurfaceSalinityStats {
 }
 
 /// タイムライン表示用の情報。
+///
+/// 3つの時計の構造をパネルに明示するためのデータ:
+/// - **ソルバー時計**: `dt_seconds` × step → `computed_time`（計算済み最新）。
+/// - **履歴バッファ**: `snapshot_interval_steps` ごとに保存・最大
+///   `history_capacity` 点のリング → シーク可能窓 [`start_time`, `end_time`]。
+/// - **表示時計**: 遅延キュー（`delay_seconds`）を通った `displayed_time`。
+/// 生物時計（加速された別時計）は `PanelStats.bio` 側が持つ。
 #[derive(Clone, Debug)]
 pub struct TimelineInfo {
     pub history_len: usize,
@@ -933,6 +974,40 @@ pub struct TimelineInfo {
     pub displayed_time: f64,
     pub max_time: f64,
     pub delay_seconds: f32,
+    /// ソルバーの時間刻み [s]。
+    pub dt_seconds: f32,
+    /// 履歴スナップショットの間隔 [ステップ]。
+    pub snapshot_interval_steps: u64,
+    /// 履歴リングバッファの容量 [点]。
+    pub history_capacity: usize,
+    /// 表示中のステップ番号。
+    pub displayed_step: u64,
+    /// 計算済みの最新時刻 [s]（表示より先行する）。
+    pub computed_time: f64,
+    /// HYCOM 快照の日付（Unix エポック秒）。日付情報なしなら None。
+    pub start_epoch: Option<f64>,
+}
+
+impl TimelineInfo {
+    /// 履歴窓 [`start_time`, `end_time`] 内での時刻 t の位置（0–1）。
+    pub fn window_fraction(&self, t: f64) -> f32 {
+        let span = (self.end_time - self.start_time).max(1.0e-9);
+        ((t - self.start_time) / span).clamp(0.0, 1.0) as f32
+    }
+
+    /// シミュレーション全体 [0, `max_time`] での時刻 t の位置（0–1）。
+    pub fn total_fraction(&self, t: f64) -> f32 {
+        (t / self.max_time.max(1.0e-9)).clamp(0.0, 1.0) as f32
+    }
+
+    /// 時刻 t に対応するステップ番号の概算（ホバー表示用）。
+    /// 実際のシークは最近傍のスナップショットにスナップする。
+    pub fn estimate_step(&self, t: f64) -> u64 {
+        if self.dt_seconds <= 0.0 {
+            return 0;
+        }
+        (t / self.dt_seconds as f64).round().max(0.0) as u64
+    }
 }
 
 /// パネル操作のうち、描画ループ側の処理が必要なアクション。
@@ -944,6 +1019,8 @@ pub struct UiActions {
     pub seek_latest: bool,
     /// 履歴の先頭時点へ進む。
     pub seek_start: bool,
+    /// 現在表示中のスナップショットから相対移動（±1 = 1スナップショット）。
+    pub seek_relative: Option<i32>,
     /// NPZ モデルを初期状態へ戻す。
     pub bio_reset: bool,
     /// 現在のメインビューを PNG として保存する（スライド用）。
@@ -1378,6 +1455,7 @@ mod tests {
         let base = crate::config::RiverConfig {
             id: "ooi_river".to_string(), longitude: 138.30, latitude: 34.77,
             flow_m3_s: 70.0, temperature_c: 16.0, salinity_psu: 0.0,
+            nitrate_mmol_m3: 80.0, silicate_mmol_m3: 200.0,
             spread_cells: 0, depth_layers: 2, time_series_file: None,
             api_url: None, cache_file: None,
             estuary_volume_m3: 1.0e6, enabled: true, osm_name: None,
@@ -1387,6 +1465,8 @@ mod tests {
         assert_eq!(info.source, RiverSource::Normal);
         assert!(info.channel.is_none(), "実河道情報は描画側が照合するまで None");
         assert!((info.flow_m3_s - 70.0).abs() < 1.0e-9);
+        assert!((info.nitrate_mmol_m3 - 80.0).abs() < 1.0e-9);
+        assert!((info.silicate_mmol_m3 - 200.0).abs() < 1.0e-9);
         let mut series = base.clone();
         series.time_series_file = Some(std::path::PathBuf::from("data/rivers/ooi.csv"));
         assert_eq!(RiverInfo::from_config(&series).source, RiverSource::TimeSeries);
@@ -1421,5 +1501,60 @@ mod tests {
         // リセットはユーザーの河道表示設定を保持する。
         view.reset_display();
         assert!(!view.show_river_channels);
+    }
+
+    #[test]
+    fn bio_environment_coupling_defaults_on() {
+        let view = state();
+        assert!(view.bio_salinity_stress);
+        assert!(view.bio_plume_turbidity);
+        assert!(view.bio_diurnal_light);
+        assert!(view.bio_photoacclimation);
+        assert!(view.bio_river_nutrients);
+        // 成長スライダーは珪藻 Vmax の既定値（鞭毛藻は ×0.6 で自動追従）。
+        assert!((view.bio_growth_per_day - 2.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn estuary_bloom_preset_crops_region_and_enables_fertilization() {
+        let mut view = state();
+        view.bio_river_nutrients = false;
+        view.apply_estuary_bloom_preset(138.2960, 34.7664);
+        assert_eq!(view.mode, ViewMode::Plankton);
+        assert!(view.show_plankton_map);
+        assert!(view.bio_enabled);
+        assert!(view.bio_river_nutrients, "施肥は自動でオン");
+        assert_eq!(view.depth_band, (0.0, 200.0));
+        assert_eq!(view.panel_tab, PanelTab::Analysis);
+        assert!((view.display_lon.0 - 138.116).abs() < 1.0e-9);
+        assert!((view.display_lon.1 - 138.476).abs() < 1.0e-9);
+        assert!((view.display_lat.0 - 34.6164).abs() < 1.0e-9);
+        assert!((view.display_lat.1 - 34.9164).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn timeline_info_fractions_and_step_estimate() {
+        let timeline = TimelineInfo {
+            history_len: 12,
+            start_time: 10.0,
+            end_time: 20.0,
+            displayed_time: 15.0,
+            max_time: 100.0,
+            delay_seconds: 3.0,
+            dt_seconds: 0.01,
+            snapshot_interval_steps: 10,
+            history_capacity: 180,
+            displayed_step: 1500,
+            computed_time: 23.0,
+            start_epoch: Some(1_567_630_800.0),
+        };
+        assert!((timeline.window_fraction(15.0) - 0.5).abs() < 1.0e-6);
+        assert_eq!(timeline.window_fraction(5.0), 0.0, "窓より前は 0 にクランプ");
+        assert_eq!(timeline.window_fraction(25.0), 1.0, "窓より後は 1 にクランプ");
+        assert!((timeline.total_fraction(15.0) - 0.15).abs() < 1.0e-6);
+        assert!((timeline.total_fraction(23.0) - 0.23).abs() < 1.0e-6);
+        assert_eq!(timeline.estimate_step(15.0), 1500);
+        assert_eq!(timeline.estimate_step(0.005), 1); // 0.005/0.01 = 0.5 → 丸め 1
+        assert_eq!(timeline.estimate_step(-1.0), 0);
     }
 }

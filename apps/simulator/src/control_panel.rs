@@ -31,7 +31,7 @@ use crate::view_state::{
     BandPreset, PanelStats, PanelTab, PlanktonSource, Playback, RiverInfo, TimelineInfo, UiActions,
     ViewMode, ViewState,
 };
-use s_bio::CHL_MG_TO_MMOL_N;
+use s_bio::{CHL_MG_TO_MMOL_N, date_string_from_epoch};
 
 // ---------------------------------------------------------------------------
 // 配色（深海の計器パネル風）
@@ -665,6 +665,22 @@ fn build_ui(
     timeline: &TimelineInfo,
     actions: &mut UiActions,
 ) {
+    // タイムラインのキーボードショートカット（←/→ = ±1 スナップショット）。
+    // スライダーなどがキーボードフォーカスを持つときは奪わない。
+    if !ctx.wants_keyboard_input() {
+        let delta = ctx.input(|i| {
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                Some(-1)
+            } else if i.key_pressed(egui::Key::ArrowRight) {
+                Some(1)
+            } else {
+                None
+            }
+        });
+        if let Some(delta) = delta {
+            actions.seek_relative = Some(delta);
+        }
+    }
     egui::TopBottomPanel::top("status").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -708,25 +724,42 @@ fn build_ui(
     egui::TopBottomPanel::bottom("timeline").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let pause_label = if view.playback == Playback::Paused { "▶ 表示を再開" } else { "⏸ 表示を停止" };
-            if ui.button(pause_label).on_hover_text("表示だけを凍結します。計算は裏で続きます。").clicked() {
+            let pause_label = if view.playback == Playback::Paused { "▶ 再開" } else { "⏸ 停止" };
+            if ui.button(pause_label).on_hover_text("表示だけを凍結します。計算は裏で続きます（キー P）。").clicked() {
                 view.toggle_playback();
             }
-            if ui.button("⏮ 先頭へ").on_hover_text("シミュレーションの先頭時点へ戻ります。").clicked() {
+            if ui.button("⏮ 先頭").on_hover_text("履歴バッファの先頭時点へ戻ります。").clicked() {
                 actions.seek_start = true;
             }
-            if ui.button("⏭ 最新へ").on_hover_text("計算済みの最新時点まで表示を進めます。").clicked() {
+            if ui.button("◀ 前").on_hover_text("1 スナップショット前へ（← キー）。").clicked() {
+                actions.seek_relative = Some(-1);
+            }
+            if ui.button("次 ▶").on_hover_text("1 スナップショット先へ（→ キー）。").clicked() {
+                actions.seek_relative = Some(1);
+            }
+            if ui.button("⏭ 最新").on_hover_text("計算済みの最新時点まで表示を進めます。").clicked() {
                 actions.seek_latest = true;
             }
-            ui.label(egui::RichText::new(format!("履歴 {} 点 ・ 表示遅延 {:.0} 秒", timeline.history_len, timeline.delay_seconds)).small().color(DIM));
+            ui.label(egui::RichText::new(format!(
+                "履歴 {}/{} 点 ・ {} step ごと ・ 遅延 {:.0} s",
+                timeline.history_len, timeline.history_capacity,
+                timeline.snapshot_interval_steps, timeline.delay_seconds
+            )).small().color(DIM));
         });
         timeline_widget(ui, timeline, actions);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!("{:.2} s", timeline.start_time)).small().monospace().color(DIM));
+            ui.label(egui::RichText::new("シーク可能窓（履歴バッファ）").small().color(DIM));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(format!("{:.2} s", timeline.end_time)).small().monospace().color(DIM));
             });
         });
+        timeline_overview(ui, timeline, actions);
+        egui::CollapsingHeader::new(
+            egui::RichText::new("データ構造と時計（データの流れ）").small().strong().color(DIM),
+        )
+        .default_open(false)
+        .show(ui, |ui| data_structure_section(ui, view, stats, timeline));
         ui.add_space(4.0);
     });
 
@@ -797,7 +830,7 @@ fn preset_strip(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
             (
                 "プランクトン",
                 ViewMode::Plankton.accent(),
-                "プランクトンモード＋表層Pヒートマップ＋観測初期化NPZ＋時間加速を一度に設定し、表層バンドへ切り替えます。",
+                "プランクトンモード＋表層Pヒートマップ＋観測初期化NPZD+Si＋時間加速を一度に設定し、表層バンドへ切り替えます。実水温・実塩分・太陽光・河川栄養塩に駆動されます。",
             ),
         ];
         for (index, (label, accent, hover)) in presets.iter().enumerate() {
@@ -1268,6 +1301,11 @@ fn river_card(ui: &mut egui::Ui, view: &mut ViewState, river: &RiverInfo) {
                 river.flow_m3_s, river.temperature_c, river.salinity_psu
             )).monospace().size(12.5).color(TEXT));
             ui.label(egui::RichText::new(format!(
+                "栄養塩（平年値の仮定）: N {:.0} ・ Si {:.0} mmol/m³ → 河口施肥",
+                river.nitrate_mmol_m3, river.silicate_mmol_m3
+            )).small().monospace().color(GREEN))
+                .on_hover_text("表示専用のプランクトンモデル（NPZD+Si）の河口施肥に使う N・Si 濃度。海洋ソルバーには影響しません。設定ファイルの simulation.rivers[].nitrate/silicate_mmol_m3 で変更できます。");
+            ui.label(egui::RichText::new(format!(
                 "河口 {:.4}°E {:.4}°N ・ 注入 {} 層",
                 river.longitude, river.latitude, river.depth_layers
             )).small().monospace().color(DIM));
@@ -1286,6 +1324,12 @@ fn river_card(ui: &mut egui::Ui, view: &mut ViewState, river: &RiverInfo) {
                     "表示領域を河口周辺に切り出し、塩分モード・表層バンド・プルーム色範囲に設定します。",
                 ).clicked() {
                     view.apply_river_preset(river.longitude, river.latitude);
+                }
+                let bloom = egui::Button::new("河口ブルーム（プランクトン）");
+                if ui.add_enabled(river.enabled, bloom).on_hover_text(
+                    "河口周辺に切り出してプランクトンモード・表層マップ・河川施肥を設定します。河口の施肥 → プルーム縁のブルーム（淡水コアは塩分耐性で抑制）を観察できます。",
+                ).clicked() {
+                    view.apply_estuary_bloom_preset(river.longitude, river.latitude);
                 }
                 if !river.enabled {
                     ui.label(egui::RichText::new("設定ファイルで enabled: true にすると流入します").small().color(DIM));
@@ -1343,21 +1387,22 @@ fn upwelling_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats
     });
 }
 
-/// 表層プランクトン（衛星観測アンカー / NPZ モデル・表示専用）。
+/// 表層プランクトン（衛星観測アンカー / NPZD+Si モデル・表示専用）。
 ///
-/// データソースは「衛星観測（固定）」「観測初期化 NPZ」「純 NPZ」の3種。
+/// データソースは「衛星観測（固定）」「観測初期化モデル」「純モデル」の3種。
 /// 衛星クロロフィル a（MODIS-Aqua, NOAA CoastWatch ERDDAP）があれば
-/// 表層初期場を実観測でアンカーする。アンカー後の時間発展はモデルで
-/// あること、衛星は表層のみで以深は仮定プロファイルであることを明記する。
+/// 表層初期場を実観測でアンカーする。時間発展は実水温・実塩分・
+/// 太陽光（季節・昼夜）・河川栄養塩に駆動される NPZD+Si モデル。
+/// アンカー後の時間発展はモデルであることを明記する。
 fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats, actions: &mut UiActions) {
-    header(ui, "表層プランクトン（衛星観測アンカー / NPZ）", |ui| {
+    header(ui, "表層プランクトン（NPZD+Si ・ 衛星観測アンカー）", |ui| {
         let preset = egui::Button::new(
             egui::RichText::new("▶ プランクトン観察を開始（ワンクリック設定）").strong().size(14.0).color(egui::Color32::WHITE),
         )
         .fill(GREEN.gamma_multiply(0.30))
         .stroke(egui::Stroke::new(1.0, GREEN));
         if ui.add(preset).on_hover_text(
-            "プランクトンモード・表層Pヒートマップ・観測初期化NPZ・時間加速を一度に設定し、表層バンド（0–200m）へ切り替えます。",
+            "プランクトンモード・表層Pヒートマップ・観測初期化NPZD+Si・時間加速を一度に設定し、表層バンド（0–200m）へ切り替えます。",
         ).clicked() {
             view.apply_plankton_preset();
         }
@@ -1401,15 +1446,47 @@ fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats,
         }
         ui.separator();
 
-        // NPZ の時間発展（観測固定ソースでは無効）。
+        // 生物時計と環境カップリング（実データ駆動の状態を一目で）。
+        ui.label(egui::RichText::new("環境カップリング（実データがモデルを駆動）").small().strong().color(TEXT));
+        let bio = &stats.bio;
+        let bio_jst = date_string_from_epoch(bio.bio_epoch + 9.0 * 3600.0);
+        let (day_label, day_color) = if bio.is_daytime { ("昼", ORANGE) } else { ("夜", BLUE) };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("生物日時 {} JST", bio_jst)).small().monospace().color(CYAN))
+                .on_hover_text("HYCOM 快照の日付から季節・昼夜が進みます。生物時間は加速された別時計です（タイムラインの「データ構造と時計」を参照）。");
+            ui.label(egui::RichText::new(day_label).small().strong().color(day_color));
+            ui.label(egui::RichText::new(format!("海面 PAR ≈ {:.0} W/m²", bio.surface_par_w_m2)).small().monospace().color(DIM))
+                .on_hover_text("太陽幾何（緯度・年積算日・地方時）×大気透過×雲量。夜は 0 で成長もゼロ。");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut view.bio_salinity_stress, "塩分耐性")
+                .on_hover_text("珪藻=海洋性（半値 14 PSU）/ 鞭毛藻=広塩性（半値 6 PSU）のロジスティック耐性。ソルバーの実塩分場を使い、プルームの淡水コアでは成長が抑制され、プルーム縁でブルームが立ちます。");
+            ui.checkbox(&mut view.bio_plume_turbidity, "プルーム濁度")
+                .on_hover_text("淡水率から河川懸濁土砂の代理として光を減衰させます。濁ったプルームコアは光制限になります。");
+            ui.checkbox(&mut view.bio_river_nutrients, "河川栄養塩の施肥")
+                .on_hover_text("河口セルの N・Si を河川濃度（平年値の仮定）へ海洋エンジンと同じ交換率で緩和します。河口の施肥 → プルーム縁のブルーム。");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut view.bio_diurnal_light, "PAR 日周期")
+                .on_hover_text("太陽幾何から瞬間 PAR を計算し、夜は成長ゼロ。オフなら日平均 PAR を使う。");
+            ui.checkbox(&mut view.bio_photoacclimation, "光順応")
+                .on_hover_text("経験光の指数移動平均（τ≈2日）に実効 I_opt が追従。弱光に順応した群が亜表層で有利になります。");
+        });
+        ui.label(egui::RichText::new(
+            "水温はソルバーの実場（Q10=2）。塩分は淡水プルームと連動: コアは耐性＋濁度で成長抑制、施肥されたプルーム縁でブルーム。河川タブの「河口ブルーム」ボタンで観察できます。",
+        ).small().color(DIM));
+        ui.separator();
+
+        // NPZD+Si の時間発展（観測固定ソースでは無効）。
         let evolve = view.plankton_source != PlanktonSource::Observation;
         ui.add_enabled_ui(evolve, |ui| {
-            ui.checkbox(&mut view.bio_enabled, "NPZ モデルを動かす");
+            ui.checkbox(&mut view.bio_enabled, "NPZD+Si モデルを動かす");
             ui.add_enabled_ui(view.bio_enabled, |ui| {
                 ui.add(egui::Slider::new(&mut view.bio_time_scale, 0.0..=200_000.0).text("時間加速").suffix("×").max_decimals(0));
-                ui.add(egui::Slider::new(&mut view.bio_growth_per_day, 0.2..=4.0).text("成長 Vmax").suffix(" /日").max_decimals(2));
+                ui.add(egui::Slider::new(&mut view.bio_growth_per_day, 0.2..=4.0).text("珪藻 Vmax").suffix(" /日").max_decimals(2))
+                    .on_hover_text("珪藻の最大摂取率。微細鞭毛藻は自動で ×0.6 に追従し、「大型・速い成長 / 小型・低栄養塩に強い」の群特性を保ちます。");
                 ui.add(egui::Slider::new(&mut view.bio_grazing_per_day, 0.0..=3.0).text("摂食 Gmax").suffix(" /日").max_decimals(2));
-                ui.add(egui::Slider::new(&mut view.bio_sink_m_per_day, 0.0..=10.0).text("沈降").suffix(" m/日").max_decimals(1));
+                ui.add(egui::Slider::new(&mut view.bio_sink_m_per_day, 0.0..=10.0).text("珪藻沈降").suffix(" m/日").max_decimals(1));
             });
         });
         ui.separator();
@@ -1438,6 +1515,15 @@ fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats,
             ui.label(egui::RichText::new(format!("最大 {:.2}", bio.surface_max_p)).small().monospace().color(TEXT));
             ui.label(egui::RichText::new(format!("ブルーム面積 {:.0}%", bio.bloom_fraction * 100.0)).small().monospace().color(GREEN));
             ui.label(egui::RichText::new(format!("生物時間 {:.2} 日", bio.bio_days)).small().monospace().color(CYAN));
+        });
+        // 群組成とケイ酸（珪藻の Si 制限が見える）。
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("珪藻割合 {:.0}%", bio.surface_diatom_fraction * 100.0)).small().monospace().color(TEXT))
+                .on_hover_text("表層 P に占める珪藻の割合。高栄養塩・強光では珪藻、貧栄養・弱光・低塩分では鞭毛藻が相対的に有利。");
+            ui.label(egui::RichText::new(format!("表層 Si {:.1} mmol/m³", bio.surface_mean_si)).small().monospace().color(BLUE))
+                .on_hover_text("溶存ケイ酸。珪藻の殻形成に必要（Si:N=1.5）。枯渇すると珪藻は止まり鞭毛藻が優占。");
+            ui.label(egui::RichText::new(format!("在庫 N {:.0} / Si {:.0} kmol", bio.total_n, bio.total_si)).small().monospace().color(DIM))
+                .on_hover_text("体積重み付き総在庫。反応項は N・Si とも厳密保存ですが、開境界・沈降埋没・河川施肥で増減します。");
         });
         ui.label(egui::RichText::new(format!(
             "クロロフィル換算: 平均 {:.2} / 最大 {:.2} mg/m³（C:Chl={:.0}・Redfield 比の仮定換算）",
@@ -1469,8 +1555,8 @@ fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats,
         }
         let note = match view.plankton_source {
             PlanktonSource::Observation => "衛星観測スナップショット（固定）。時間発展はありません。衛星は表層のみで、以深は仮定プロファイルです。ソルバー・海流データは変更しません。",
-            PlanktonSource::NpzAnchored => "初期場は衛星観測アンカー。その後の時間発展は NPZ モデル（観測ではない）。栄養塩 N・動物プランクトン Z はモデル値。タイムラインシーク時は観測初期場へ戻ります。",
-            PlanktonSource::Npz => "プランクトンは海流に駆動されるモデル値で、観測ではありません。ソルバー・入力データは変更しません。",
+            PlanktonSource::NpzAnchored => "初期場は衛星観測アンカー。その後の時間発展は NPZD+Si モデル（観測ではない）。栄養塩 N・ケイ酸 Si・動物 Z・砕屑物 D はモデル値。タイムラインシーク時は観測初期場へ戻ります。",
+            PlanktonSource::Npz => "プランクトンは海流・実水温・実塩分・太陽光・河川栄養塩に駆動されるモデル値で、観測ではありません。ソルバー・入力データは変更しません。",
         };
         ui.label(egui::RichText::new(note).small().color(DIM));
     });
@@ -1598,25 +1684,31 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiA
     painter.rect_filled(rect, egui::CornerRadius::same(6), TROUGH);
     for i in 0..=10 {
         let x = rect.left() + rect.width() * i as f32 / 10.0;
+        let major = i % 5 == 0;
         painter.line_segment(
-            [egui::pos2(x, rect.bottom() - 7.0), egui::pos2(x, rect.bottom() - 2.0)],
-            egui::Stroke::new(1.0, LINE),
+            [egui::pos2(x, rect.bottom() - if major { 10.0 } else { 7.0 }), egui::pos2(x, rect.bottom() - 2.0)],
+            egui::Stroke::new(1.0, if major { DIM } else { LINE }),
         );
     }
     let span = (timeline.end_time - timeline.start_time).max(1.0e-9);
-    let frac = ((timeline.displayed_time - timeline.start_time) / span).clamp(0.0, 1.0) as f32;
+    let frac = timeline.window_fraction(timeline.displayed_time);
     let fill = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + rect.width() * frac, rect.bottom()));
     painter.rect_filled(fill, egui::CornerRadius::same(6), CYAN.gamma_multiply(0.22));
     let cx = rect.left() + rect.width() * frac;
     painter.line_segment([egui::pos2(cx, rect.top() + 3.0), egui::pos2(cx, rect.bottom() - 3.0)], egui::Stroke::new(2.0, CYAN));
     painter.circle_filled(egui::pos2(cx, rect.center().y), 5.0, CYAN);
+    // 右端 = 履歴の最新（計算済み最新スナップショット）。
+    painter.line_segment(
+        [egui::pos2(rect.right() - 1.5, rect.top() + 3.0), egui::pos2(rect.right() - 1.5, rect.bottom() - 3.0)],
+        egui::Stroke::new(2.0, GREEN.gamma_multiply(0.7)),
+    );
 
     if response.dragged() || response.hovered() {
         if let Some(p) = response.interact_pointer_pos() {
             let gx = p.x.clamp(rect.left(), rect.right());
             let hover_frac = ((gx - rect.left()) / rect.width()).clamp(0.0, 1.0);
             hover_time = Some(timeline.start_time + hover_frac as f64 * span);
-            
+
             if response.dragged() {
                 painter.line_segment([egui::pos2(gx, rect.top() + 3.0), egui::pos2(gx, rect.bottom() - 3.0)], egui::Stroke::new(2.0, ORANGE));
             } else {
@@ -1624,19 +1716,122 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiA
             }
         }
     }
-    
+
     if response.hovered() {
         painter.rect_stroke(rect, egui::CornerRadius::same(6), egui::Stroke::new(1.0, CYAN.gamma_multiply(0.5)), egui::StrokeKind::Inside);
     }
-    
+
     if response.clicked() || response.drag_stopped() {
         if let Some(p) = response.interact_pointer_pos() {
             actions.seek_fraction = Some(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
         }
     }
 
-    // ホバー時の時刻をツールチップとして表示
+    // ホバー位置の時刻とステップ概算をツールチップで表示。
     if let Some(time) = hover_time {
-        response.on_hover_text(format!("{:.2} 秒", time));
+        response.on_hover_text(format!(
+            "t ≈ {:.2} s ・ step ≈ {}\nクリック / ドラッグで最近傍のスナップショットへシーク（{} step ごと）",
+            time, timeline.estimate_step(time), timeline.snapshot_interval_steps
+        ));
     }
+}
+
+/// シミュレーション全体のミニマップ（データ構造の可視化）。
+///
+/// 全範囲 [0, max_time] の上に履歴バッファの窓（シーク可能範囲）を
+/// 明るい帯で重ね、表示位置（シアン）と計算済み最新（橙）を描く。
+/// 「履歴は全体の一部しか保持しないリングバッファ」であることを
+/// 一目で伝える。クリックで窓内の対応時刻へシークする。
+fn timeline_overview(ui: &mut egui::Ui, timeline: &TimelineInfo, actions: &mut UiActions) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(4), TROUGH);
+    // 履歴バッファの窓（シーク可能範囲）。
+    let x0 = rect.left() + rect.width() * timeline.total_fraction(timeline.start_time);
+    let x1 = rect.left() + rect.width() * timeline.total_fraction(timeline.end_time);
+    let window = egui::Rect::from_min_max(
+        egui::pos2(x0, rect.top() + 2.0),
+        egui::pos2(x1.max(x0 + 2.0), rect.bottom() - 2.0),
+    );
+    painter.rect_filled(window, egui::CornerRadius::same(3), CYAN.gamma_multiply(0.18));
+    painter.rect_stroke(window, egui::CornerRadius::same(3), egui::Stroke::new(1.0, CYAN.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+    // 表示位置（シアン線）と計算済み最新（橙丸）。
+    let dx = rect.left() + rect.width() * timeline.total_fraction(timeline.displayed_time);
+    painter.line_segment([egui::pos2(dx, rect.top() + 1.0), egui::pos2(dx, rect.bottom() - 1.0)], egui::Stroke::new(2.0, CYAN));
+    let cx = rect.left() + rect.width() * timeline.total_fraction(timeline.computed_time);
+    painter.circle_filled(egui::pos2(cx, rect.center().y), 3.0, ORANGE);
+
+    if response.clicked() {
+        if let Some(p) = response.interact_pointer_pos() {
+            let t = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * timeline.max_time;
+            // 窓の外をクリックしたら窓の端（先頭/最新）へスナップ。
+            actions.seek_fraction = Some(timeline.window_fraction(t));
+        }
+    }
+    response.on_hover_text(format!(
+        "シミュレーション全体 0–{:.0} s。明るい帯 = 履歴バッファ（シーク可能・最大 {} 点で古い点から破棄）。\nシアン線 = 表示位置 ・ 橙丸 = 計算済み最新（{:.1} s）。クリックで窓内へジャンプ。",
+        timeline.max_time, timeline.history_capacity, timeline.computed_time
+    ));
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("0 s").small().monospace().color(DIM));
+        ui.label(egui::RichText::new("シミュレーション全体").small().color(DIM));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(format!("{:.0} s", timeline.max_time)).small().monospace().color(DIM));
+            ui.label(egui::RichText::new(format!("● 計算済み {:.1} s", timeline.computed_time)).small().monospace().color(ORANGE));
+        });
+    });
+}
+
+/// データ構造と3つの時計の説明（ライブ値付き）。
+///
+/// HYCOM 快照 → ソルバー → 履歴リングバッファ → 遅延キュー → 表示、
+/// そして別時計の生物時間、というデータの流れを番号付きで示す。
+fn data_structure_section(
+    ui: &mut egui::Ui,
+    view: &ViewState,
+    stats: &PanelStats,
+    timeline: &TimelineInfo,
+) {
+    let epoch_text = match timeline.start_epoch {
+        Some(epoch) => format!("{} UTC", date_string_from_epoch(epoch)),
+        None => "日付情報なし（生物時計は既定の夏の正午から）".to_owned(),
+    };
+    let bio_jst = date_string_from_epoch(stats.bio.bio_epoch + 9.0 * 3600.0);
+    let rows: [(&str, egui::Color32, &str, String, &str); 5] = [
+        (
+            "①", CYAN, "入力 HYCOM 快照", epoch_text,
+            "海洋場の t=0。生物時計（季節・昼夜）の日付基準もこれ。",
+        ),
+        (
+            "②", ORANGE, "ソルバー", 
+            format!("dt {:.3} s × {} step → 計算済み t {:.2} / {:.0} s", timeline.dt_seconds, stats.computed_step, timeline.computed_time, timeline.max_time),
+            "裏のスレッドが表示より先行して計算する。",
+        ),
+        (
+            "③", GREEN, "履歴バッファ",
+            format!("{} step ごとに快照 ・ リング最大 {} 点 → 現在 {} 点（{:.1}–{:.1} s）", timeline.snapshot_interval_steps, timeline.history_capacity, timeline.history_len, timeline.start_time, timeline.end_time),
+            "タイムラインでシークできる範囲。古い点から破棄される。",
+        ),
+        (
+            "④", CYAN, "遅延キュー",
+            format!("{:.0} s 遅延 → 表示 t {:.2} s（step {}）", timeline.delay_seconds, timeline.displayed_time, timeline.displayed_step),
+            "計算のばらつきをならして滑らかに表示する。",
+        ),
+        (
+            "⑤", GREEN, "生物時計",
+            format!("×{:.0} 加速 ・ {:.2} 日経過 → {} JST", view.bio_time_scale, stats.bio.bio_days, bio_jst),
+            "海洋とは別の加速時計。シーク時は初期場へリセットされる。",
+        ),
+    ];
+    for (num, color, name, value, note) in rows {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(num).color(color).strong());
+            ui.label(egui::RichText::new(name).small().strong().color(TEXT));
+            ui.label(egui::RichText::new(value).small().monospace().color(color));
+        });
+        ui.label(egui::RichText::new(format!("    {note}")).small().color(DIM));
+    }
+    ui.label(egui::RichText::new(
+        "シークするとソルバーはその快照から再開し、それ以降の履歴は破棄されます。生物場は快照に含まれないため、初期場（観測アンカー）から育て直します。",
+    ).small().color(DIM));
 }

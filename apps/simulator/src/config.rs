@@ -311,6 +311,9 @@ fn default_river_velocity_cap() -> f32 { 0.05 }
 /// 流量 [m³/s]・水温 [°C]・塩分 [PSU] を指定する。流入位置（経度・緯度）に
 /// 最も近い海域セルの表層数層にソース項として加算する。設定ファイルで
 /// 追加・削除・編集でき、平年値と実観測時系列の両方をサポートする。
+/// 硝酸塩・ケイ酸濃度（nitrate/silicate_mmol_m3・平年値の仮定）は
+/// 表示専用のプランクトンモデル（s-bio）の河口施肥にのみ使われ、
+/// 海洋ソルバーのトレーサーには影響しない。
 ///
 /// ## データソース
 /// - **平年値**（既定）: `flow_m3_s` / `temperature_c` を固定値で指定。
@@ -338,6 +341,17 @@ pub struct RiverConfig {
     /// 河川塩分 [PSU]。通常は 0（淡水）。
     #[serde(default)]
     pub salinity_psu: f64,
+    /// 河川の硝酸塩濃度 [mmol N/m³]（平年値の仮定）。
+    /// 表示専用のプランクトンモデル（s-bio）の河口施肥にのみ使う。
+    /// 海洋ソルバーのトレーサーには影響しない。
+    /// 既定 80 は日本の沿岸河川の代表値（~50–150 µM）の仮定。
+    #[serde(default = "default_river_nitrate")]
+    pub nitrate_mmol_m3: f64,
+    /// 河川の溶存ケイ酸濃度 [mmol Si/m³]（平年値の仮定）。
+    /// 珪藻の殻形成に使う。風化由来で硝酸塩より高い（~100–300 µM）。
+    /// 表示専用のプランクトンモデルの河口施肥にのみ使う。
+    #[serde(default = "default_river_silicate")]
+    pub silicate_mmol_m3: f64,
     /// 流入を広げるセル半径（水平）。0なら単一セル、1なら3×3セル。
     #[serde(default = "default_river_spread")]
     pub spread_cells: usize,
@@ -372,6 +386,8 @@ pub struct RiverConfig {
 
 fn default_river_flow() -> f64 { 50.0 }
 fn default_river_temperature() -> f64 { 15.0 }
+fn default_river_nitrate() -> f64 { 80.0 }
+fn default_river_silicate() -> f64 { 200.0 }
 fn default_river_spread() -> usize { 0 }
 fn default_river_depth_layers() -> usize { 2 }
 fn default_river_estuary_volume() -> f64 { 1.0e6 }

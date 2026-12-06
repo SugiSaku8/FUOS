@@ -1042,6 +1042,7 @@ mod tests {
         let rivers = vec![RiverConfig {
             id: "ooi_river".into(), longitude: 138.30, latitude: 34.72,
             flow_m3_s: 70.0, temperature_c: 16.0, salinity_psu: 0.0,
+            nitrate_mmol_m3: 80.0, silicate_mmol_m3: 200.0,
             spread_cells: 0, depth_layers: 2,
             time_series_file: None, api_url: None, cache_file: None,
             estuary_volume_m3: 1.0e6, enabled: true, osm_name: None,
