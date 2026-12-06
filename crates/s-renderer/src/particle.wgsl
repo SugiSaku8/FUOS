@@ -12,6 +12,9 @@ struct VertexInput {
     @location(0)
     position: vec3<f32>,
 
+    @location(1)
+    color: vec3<f32>,
+
 };
 
 
@@ -19,6 +22,9 @@ struct VertexOutput {
 
     @builtin(position)
     position: vec4<f32>,
+
+    @location(0)
+    color: vec3<f32>,
 
 };
 
@@ -37,13 +43,16 @@ fn vs_main(
             1.0
         );
 
+    out.color = input.color;
+
     return out;
 }
 
 
 @fragment
-fn fs_main()
+fn fs_main(input: VertexOutput)
 -> @location(0) vec4<f32>{
 
-return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    // アルファは1.0固定で不透明に描画（粒子の視認性を確保）
+    return vec4<f32>(input.color, 1.0);
 }
