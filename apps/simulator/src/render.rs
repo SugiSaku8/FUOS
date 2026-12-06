@@ -1031,14 +1031,14 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 } else {
                     None
                 };
-                // 流線（トレーサー）はプランクトンモード以外のすべてのモードで表示。
-                // プランクトンモードでは、流線は非表示でプランクトン粒子のみ表示。
-                let in_plankton_mode = view.mode == ViewMode::Plankton;
-                let show_flow_lines = !terrain_only && !in_plankton_mode;
+                // 流線（トレーサー）はすべてのモードで表示する。
+                // プランクトンモードでも流線を表示し、プランクトン粒子と
+                // 併用することで「流れる様子」を明確にする。
+                let show_flow_lines = !terrain_only;
                 let flow_arg = if show_flow_lines { Some(&gpu_flow) } else { None };
-                // プランクトン粒子はプランクトンモード時のみ表示。
-                // 他のモードでは流線が表示されるので、プランクトン粒子は非表示。
-                let plankton_arg = if !terrain_only && in_plankton_mode && view.show_plankton_map && gpu_plankton_particles.vertex_count() > 0 {
+                // プランクトン粒子はプランクトンモード時のみ追加表示。
+                // 他のモードでは流線のみ。
+                let plankton_arg = if !terrain_only && view.mode == ViewMode::Plankton && view.show_plankton_map && gpu_plankton_particles.vertex_count() > 0 {
                     Some(&gpu_plankton_particles)
                 } else {
                     None

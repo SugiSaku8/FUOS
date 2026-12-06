@@ -766,14 +766,12 @@ fn build_ui(
 
     egui::TopBottomPanel::top("presets").show(ctx, |ui| {
         ui.add_space(4.0);
-        preset_strip(ui, view, stats);
+        preset_section(ui, view, stats);
         ui.add_space(2.0);
     });
 
     egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
         ui.add_space(2.0);
-        tab_bar(ui, view, stats);
-        ui.add_space(4.0);
         active_filters_strip(ui, view);
         ui.add_space(2.0);
     });
@@ -882,36 +880,78 @@ fn build_ui(
 
     egui::CentralPanel::default().show(ctx, |ui| {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.label(egui::RichText::new(view.panel_tab.hint()).small().color(DIM));
-            ui.add_space(2.0);
-            match view.panel_tab {
-                PanelTab::Observe => {
-                    mode_section(ui, view);
-                    ui.add_space(6.0);
-                    streamline_section(ui, view);
-                }
-                PanelTab::Area => {
+            // モード選択（常に表示）
+            mode_section(ui, view);
+            ui.add_space(8.0);
+
+            // ワンクリックプリセット
+            preset_section(ui, view, stats);
+            ui.add_space(8.0);
+
+            // 深度・領域
+            egui::CollapsingHeader::new(egui::RichText::new("深度・表示領域").strong().size(14.0))
+                .default_open(false)
+                .show(ui, |ui| {
                     band_section(ui, view, stats);
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     region_section(ui, view, stats);
-                }
-                PanelTab::Rivers => rivers_section(ui, view, stats),
-                PanelTab::Analysis => {
+                });
+            ui.add_space(4.0);
+
+            // 流線の見た目
+            egui::CollapsingHeader::new(egui::RichText::new("流線の見た目").strong().size(14.0))
+                .default_open(false)
+                .show(ui, |ui| {
+                    streamline_section(ui, view);
+                });
+            ui.add_space(4.0);
+
+            // 湧昇
+            egui::CollapsingHeader::new(egui::RichText::new("湧昇の強調・抽出").strong().size(14.0))
+                .default_open(false)
+                .show(ui, |ui| {
                     upwelling_section(ui, view, stats);
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     profile_section(ui, view, stats);
-                    ui.add_space(6.0);
+                });
+            ui.add_space(4.0);
+
+            // 鉛直断面
+            egui::CollapsingHeader::new(egui::RichText::new("鉛直断面").strong().size(14.0))
+                .default_open(false)
+                .show(ui, |ui| {
                     section_section(ui, view);
-                    ui.add_space(6.0);
+                });
+            ui.add_space(4.0);
+
+            // プランクトン
+            egui::CollapsingHeader::new(egui::RichText::new("プランクトン").strong().size(14.0))
+                .default_open(false)
+                .show(ui, |ui| {
                     plankton_section(ui, view, stats, actions);
-                }
-                PanelTab::Terrain => bathymetry_section(ui, view, actions),
-            }
+                });
+            ui.add_space(4.0);
+
+            // 河川
+            egui::CollapsingHeader::new(egui::RichText::new("河川流入").strong().size(14.0))
+                .default_open(false)
+                .show(ui, |ui| {
+                    rivers_section(ui, view, stats);
+                });
+            ui.add_space(4.0);
+
+            // 地形・保存
+            egui::CollapsingHeader::new(egui::RichText::new("地形・PNG保存").strong().size(14.0))
+                .default_open(false)
+                .show(ui, |ui| {
+                    bathymetry_section(ui, view, actions);
+                });
+
             ui.add_space(8.0);
             ui.separator();
             ui.label(egui::RichText::new("すべての設定は表示のみ。ソルバー・入力データは変更しません。").small().color(DIM));
             ui.label(egui::RichText::new("ショートカット（メイン窓）: 1–7 色分けモード ・ 0 湧昇解除 ・ R 全域表示 ・ B 地形のみ ・ F PNG保存 ・ P 停止/再生 ・ WASD+右ドラッグ カメラ").small().color(DIM));
-            ui.label(egui::RichText::new("ショートカット（このパネル）: ←/→ 1スナップショット移動 ・ Home 先頭 ・ End 戻る（最新） ・ P 停止/再生（時刻の停止・流線は流れ続ける・計算は常に継続）").small().color(DIM));
+            ui.label(egui::RichText::new("ショートカット（このパネル）: ←/→ 1スナップショット移動 ・ Home 先頭 ・ End 戻る（最新） ・ P 停止/再生").small().color(DIM));
         });
     });
 }
@@ -926,14 +966,14 @@ fn header(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
 ///
 /// 「何を見たいか」ごとにモード・深度バンド・色範囲を一度に設定し、
 /// 関連するタブへ自動で移動する。すべて表示専用で、ソルバーは不変。
-fn preset_strip(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
+fn preset_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("ワンクリック観察").small().strong().color(DIM));
+        ui.label(egui::RichText::new("ワンクリック").strong().size(13.0).color(DIM));
         let presets: [(&str, [f32; 3], &str); 4] = [
             (
                 "淡水プルーム",
                 ViewMode::Salinity.accent(),
-                "塩分モード＋表層 0–200 m＋プルームが見やすい色範囲（30–34.5 PSU）を一度に設定します。「河川」タブへ移動し、河口ごとのズーム観察もできます。",
+                "塩分モード＋表層 0–200 m＋プルームが見やすい色範囲（30–34.5 PSU）を一度に設定します。",
             ),
             (
                 "黒潮・流速",
@@ -948,13 +988,13 @@ fn preset_strip(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
             (
                 "プランクトン",
                 ViewMode::Plankton.accent(),
-                "プランクトンモード＋P ボリューム表示（全層）＋鉛直断面（P 背景・w 矢印）＋観測初期化 NPZD+Si＋時間加速を一度に設定し、全層バンドへ切り替えます。表層・亜表層・中層のブルームと沈降・深層栄養塩を 3次元で観察。実水温・実塩分・太陽光・河川栄養塩・海底再鉱化に駆動されます。",
+                "プランクトンモード＋P ボリューム表示（全層）＋鉛直断面（P 背景・w 矢印）＋観測初期化 NPZD+Si＋時間加速を一度に設定し、全層バンドへ切り替えます。",
             ),
         ];
         for (index, (label, accent, hover)) in presets.iter().enumerate() {
             let accent = color32(*accent);
             let button = egui::Button::new(
-                egui::RichText::new(format!("▶ {label}")).strong().size(13.0).color(egui::Color32::WHITE),
+                egui::RichText::new(format!("▶ {label}")).strong().size(12.0).color(egui::Color32::WHITE),
             )
             .fill(accent.gamma_multiply(0.22))
             .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.8)));
@@ -968,7 +1008,7 @@ fn preset_strip(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
             }
         }
         if ui.button("リセット").on_hover_text(
-            "色分け・深度バンド・表示領域・抽出・断面を既定へ戻します。流線本数・軌跡長・生物パラメータは保持。ソルバー・データは変更しません。",
+            "色分け・深度バンド・表示領域・抽出・断面を既定へ戻します。流線本数・軌跡長・生物パラメータは保持。",
         ).clicked() {
             view.reset_display();
         }
