@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use s_field::Coordinates;
 use s_renderer::{
-    GeoBounds, GeoConverter, GeoRegion, GpuFlowMesh, HeightMap, Renderer, TerrainMesh, TerrainVertex,
+    FlowDisplayOptions, GeoBounds, GeoConverter, GeoRegion, GpuFlowMesh, HeightMap, Renderer, TerrainMesh, TerrainVertex,
     build_plankton_surface_vertices, build_section_fill_vertices, build_section_vertices,
     camera_controller::CameraController, contour::generate_bathymetry_contours_with_scale,
     flow::{FlowVertex},
@@ -376,6 +376,17 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     let mut displayed_field = initial_field.clone();
     let mut displayed_step = initial_step;
     let mut displayed_time = initial_time;
+    // 起動直後から流線が見えるように軌跡を育てる（表示専用・時刻は進めない）。
+    warm_up_particles(
+        &mut particles,
+        &displayed_field,
+        &converter,
+        displayed_time,
+        view.trail_points,
+        &config,
+        &view.flow_options(),
+        &bio.p_f32(),
+    );
     // 現在の表示フレームがディスクの保存データ由来か（パネルのバッジ用）。
     let mut displayed_from_disk = false;
     // 表示前線（遅延キューを通った表示可能な最新 = 計算の約3秒前）。
@@ -536,6 +547,17 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 if view.particles_revision != last_revision {
                     active_seeds = band_seeds(&seed_points, view.flow_fraction, view.depth_band, coordinates.depth(), view.region());
                     particles = make_particles(&active_seeds, &config, &seafloor, view.region());
+                    // 再構築の最初のフレームから流線が見えるように軌跡を育てる。
+                    warm_up_particles(
+                        &mut particles,
+                        &displayed_field,
+                        &converter,
+                        displayed_time,
+                        view.trail_points,
+                        &config,
+                        &view.flow_options(),
+                        &bio.p_f32(),
+                    );
                     last_revision = view.particles_revision;
                     last_trail = usize::MAX; // 軌跡長も再適用する
                 }
@@ -564,9 +586,19 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                         displayed_from_disk = from_disk;
                         replay_time = time;
                         displayed_follows_live = false;
-                        // 粒子はシーク先の流場で仕切り直す（表示専用）。
+                        // 粒子はシーク先の流場で仕切り直し、その瞬間から流線が
+                        // 見えるように軌跡を育てる（表示専用・時刻は進めない）。
                         particles = make_particles(&active_seeds, &config, &seafloor, view.region());
-                        particles.set_max_trail_points(view.trail_points);
+                        warm_up_particles(
+                            &mut particles,
+                            &displayed_field,
+                            &converter,
+                            displayed_time,
+                            view.trail_points,
+                            &config,
+                            &view.flow_options(),
+                            &bio.p_f32(),
+                        );
                         view.playback = playback_after_seek(time, timeline.end_time, false);
                         // 生物場は快照に含まれず、巻き戻さない。停止・再生中は
                         // 一時停止し、ライブ復帰で続きから再開する（表示専用診断）。
@@ -752,10 +784,11 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 particles.set_plankton(&plankton_field);
                 particles.set_salinity(displayed_field.salinity().field().as_slice());
 
-                // 粒子はライブと再生（Replaying）のどちらでも動かす。
-                // 再生中は「その時点の流場」でトレーサーが流れる。
-                // 停止（Paused）だけ完全凍結（PNG 撮影用）。
-                if view.playback.moves_particles() {
+                // 流線（トレーサー）はどの表示状態でも「表示中の流場」で流れる。
+                // 時刻停止（Paused）でもその時刻の流線が見え、流れ続ける。
+                // 再生中は再生速度に連動。完全に止めるのは明示的な流線凍結
+                // （view.tracer_freeze・PNG 撮影用）だけ。
+                if view.tracers_flowing() {
                     particles.update_styled(
                         displayed_field.velocity(),
                         temperature_slice,
@@ -1181,6 +1214,39 @@ fn make_particles(seeds: &[[f32; 3]], config: &Config, seafloor: &Seafloor, regi
     )
     .with_seafloor(seafloor.clone())
     .with_region(region)
+}
+
+/// 粒子（再）構築直後に軌跡を育てるウォームアップ（表示専用）。
+///
+/// シーク・深度バンド変更・起動の最初のフレームから流線が見えるように、
+/// 表示中の流場で軌跡長ぶんだけ見た目ステップを進める。時刻は進めない
+/// （物理・入力データは不変。あくまでトレーサーの見た目だけ）。
+fn warm_up_particles(
+    particles: &mut FlowParticleSystem,
+    field: &s_field::OceanField,
+    converter: &GeoConverter,
+    time: f64,
+    trail_points: usize,
+    config: &Config,
+    options: &FlowDisplayOptions,
+    plankton: &[f32],
+) {
+    particles.set_max_trail_points(trail_points);
+    particles.set_plankton(plankton);
+    particles.set_salinity(field.salinity().field().as_slice());
+    let temperature = field.temperature().field().as_slice();
+    for _ in 0..trail_points.clamp(8, 96) {
+        particles.update_styled(
+            field.velocity(),
+            temperature,
+            converter,
+            1.0 / 60.0,
+            config.render.particle_speed_multiplier,
+            time,
+            config.render.particle_disappear_speed_mps,
+            options,
+        );
+    }
 }
 
 /// 表示領域内で深度バンド内のシードを選び、流線本数の割合を適用する。

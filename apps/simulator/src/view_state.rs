@@ -127,13 +127,16 @@ impl PanelTab {
 ///
 /// 計算スレッドはこの状態に関係なく**always 進む**。表示だけがこの状態に従う:
 /// - [`Live`](Playback::Live): 遅延キュー前線（計算の約3秒前）に追従。
-/// - [`Paused`](Playback::Paused): 過去を指したときの既定。その時刻で凍結。
+/// - [`Paused`](Playback::Paused): 過去を指したときの既定。**時刻だけ**停止。
+///   流線（トレーサー）はその時刻の流場で流れ続けるので、シークした瞬間から
+///   その時の海流が見える。完全に止めたいときは [`ViewState::tracer_freeze`]。
 /// - [`Replaying`](Playback::Replaying): 停止地点から履歴を前へ再生。前線に追いつくと Live。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Playback {
     /// 遅延キュー前線（表示可能な最新 = 計算の約3秒前）に追従するライブ表示。
     Live,
-    /// 表示を凍結（過去シークの既定・⏸ 停止）。計算は裏で継続。
+    /// 時刻を停止（過去シークの既定・⏸ 停止）。流線はその時刻の流場で
+    /// 流れ続ける（表示専用）。計算は裏で継続。
     Paused,
     /// 停止地点から履歴を前へ再生（▶ 再生）。表示前線に追いつくと自動で Live。
     /// 計算と履歴の記録は裏で続き、再生は保存データ＋直近RAMを読むだけ。
@@ -152,11 +155,6 @@ impl Playback {
     /// 遅延キュー前線に追従するライブ表示かどうか。
     pub fn follows_live(self) -> bool {
         matches!(self, Self::Live)
-    }
-
-    /// 粒子（トレーサー）を動かすか。停止中だけ完全凍結（PNG 撮影用）。
-    pub fn moves_particles(self) -> bool {
-        !matches!(self, Self::Paused)
     }
 }
 
@@ -319,6 +317,10 @@ pub struct ViewState {
     pub playback: Playback,
     /// 再生速度（実時間1秒あたりに進めるシミュレーション秒）。▶ 再生で使う。
     pub replay_speed: f32,
+    /// 流線（トレーサー）を完全に凍結する（PNG 撮影用の明示オプション）。
+    /// 既定は false。時刻停止（Paused）でも流線は流れ続けるのが既定で、
+    /// 「その瞬間の流線が見えない」を防ぐ。表示専用・物理は不変。
+    pub tracer_freeze: bool,
     pub lon_range: (f64, f64),
     pub lat_range: (f64, f64),
     /// 表示領域（この経度帯・緯度帯だけ表示）。既定は計算領域全体。
@@ -405,6 +407,7 @@ impl ViewState {
             hotspot_count: 8,
             playback: Playback::Live,
             replay_speed: 1.0,
+            tracer_freeze: false,
             lon_range,
             lat_range,
             display_lon: lon_range,
@@ -482,8 +485,9 @@ impl ViewState {
 
     /// ▶/⏸ ボタン（P キー）のトグル。
     ///
-    /// ライブ中は⏸でそのフレームを凍結（Paused）。停止中は▶でその地点から
-    /// 履歴を前へ再生（Replaying）。再生中は⏸で再び凍結。計算は常に裏で進む。
+    /// ライブ中は⏸で時刻を停止（Paused）。流線はその時刻の流場で流れ続ける。
+    /// 停止中は▶でその地点から時刻を前へ進める（Replaying）。再生中は⏸で
+    /// 再び時刻停止。計算は常に裏で進む。
     /// 最新（表示前線）へ戻るのは [`go_live`](Self::go_live)（⏭ ライブ / End）。
     pub fn toggle_playback(&mut self) {
         self.playback = match self.playback {
@@ -496,6 +500,13 @@ impl ViewState {
     /// 表示前線（計算の約3秒前）へのライブ追従に戻る（⏭ ライブ / End）。
     pub fn go_live(&mut self) {
         self.playback = Playback::Live;
+    }
+
+    /// 流線（トレーサー）を流すか。表示専用の「流線凍結」（PNG 撮影用）の
+    /// ときだけ止める。時刻停止（Paused）・再生（Replaying）・ライブの
+    /// どの状態でも、流線は**表示中の流場**で流れ続ける。
+    pub fn tracers_flowing(&self) -> bool {
+        !self.tracer_freeze
     }
 
     /// 表示領域を設定する。計算領域内にクランプ・順序整理し、
@@ -745,6 +756,7 @@ impl ViewState {
         self.plankton_gate_mmol = 0.0;
         self.show_plankton_map = false;
         self.bathymetry.enabled = false;
+        self.tracer_freeze = false;
         self.panel_tab = PanelTab::Observe;
     }
 
@@ -1622,12 +1634,14 @@ mod tests {
         view.apply_river_preset(138.30, 34.77);
         view.set_salinity_range(31.0, 33.0);
         view.bathymetry.enabled = true;
+        view.tracer_freeze = true;
         view.reset_display();
         assert_eq!(view.mode, ViewMode::Neutral);
         assert_eq!(view.depth_band, (0.0, 3750.0));
         assert!(!view.region_active());
         assert_eq!(view.panel_tab, PanelTab::Observe);
         assert!(!view.bathymetry.enabled);
+        assert!(!view.tracer_freeze, "流線凍結もリセットで解除");
         assert!((view.salinity_min_psu - 30.0).abs() < 1.0e-6);
         assert!((view.flow_fraction - 0.5).abs() < 1.0e-6, "流線本数は独立したユーザー設定");
         assert_eq!(view.trail_points, 24, "軌跡長は独立したユーザー設定");
@@ -1894,10 +1908,16 @@ mod tests {
         assert!(view.playback.follows_live());
         assert!(!Playback::Paused.follows_live());
         assert!(!Playback::Replaying.follows_live());
-        // 粒子はライブと再生で動き、停止だけ凍結。
-        assert!(Playback::Live.moves_particles());
-        assert!(Playback::Replaying.moves_particles());
-        assert!(!Playback::Paused.moves_particles());
+        // 流線はどの表示状態でも流れる（時刻停止でもその時刻の流線が見える）。
+        // 完全に止めるのは PNG 撮影用の明示凍結だけ。
+        assert!(view.tracers_flowing(), "ライブは流線が流れる");
+        view.playback = Playback::Paused;
+        assert!(view.tracers_flowing(), "時刻停止でも流線はその時刻の場で流れる");
+        view.playback = Playback::Replaying;
+        assert!(view.tracers_flowing(), "再生中も流線は流れる");
+        view.tracer_freeze = true;
+        assert!(!view.tracers_flowing(), "明示凍結（PNG用）だけ流線を止める");
+        view.tracer_freeze = false;
         assert_eq!(Playback::Paused.label(), "停止");
         assert_eq!(Playback::Replaying.label(), "再生");
         // 既定の再生速度は ×1。

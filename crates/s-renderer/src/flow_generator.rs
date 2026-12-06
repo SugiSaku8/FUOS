@@ -1086,6 +1086,30 @@ mod tests {
     }
 
     #[test]
+    fn fresh_particles_grow_streamlines_at_frozen_time() {
+        // タイムファインダーで過去を指した直後（時刻停止）でも流線が見えること。
+        // 構築直後は軌跡が空で何も描けないが、時刻を進めずに見た目ステップだけ
+        // 進めるウォームアップで軌跡が育ち、vertices() が空でなくなる。
+        let velocity = uniform_eastward_field();
+        let converter = test_converter();
+        let seeds = [[138.125_f32, 34.5, 100.0]];
+        let mut system = FlowParticleSystem::new(&seeds, 24);
+        assert!(system.vertices().is_empty(), "構築直後は軌跡が空");
+        // 見た目歩幅は速度倍率 1 で 0.03×格子幅 = 0.015°。24 ステップで
+        // 138.125 → 138.485°E（計算領域 138–139°E の内側）。時刻は 0.0 のまま。
+        for _ in 0..24 {
+            system.update(&velocity, &converter, 0.016, 1.0, 0.0);
+        }
+        assert!(!system.vertices().is_empty(), "ウォームアップで時刻停止でも流線が育つ");
+        assert!(system.particles[0].trail.len() >= 2, "軌跡が2点以上あれば線分が描ける");
+        // 時刻停止のままでも流線は流れ続ける（さらに進めても描画は維持）。
+        for _ in 0..6 {
+            system.update(&velocity, &converter, 0.016, 1.0, 0.0);
+        }
+        assert!(!system.vertices().is_empty(), "時刻停止でも流線は流れ続ける");
+    }
+
+    #[test]
     fn without_seafloor_particle_leaks_into_land() {
         // 拘束なしの旧挙動: 粗い格子マスクだけでは陸域へ侵入する。
         let velocity = uniform_eastward_field();

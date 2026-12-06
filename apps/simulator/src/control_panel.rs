@@ -732,7 +732,7 @@ fn build_ui(
                     ui.label(egui::RichText::new(label).color(color).strong())
                         .on_hover_text(match view.playback {
                             Playback::Replaying => "過去を再生中。計算と履歴の記録は裏で続いています。表示前線に追いつくと自動でライブに戻ります。⏭ ライブ / End でいつでも最新へ。",
-                            _ => "表示だけを凍結中（過去を指した既定）。計算は裏で続いています。▶ 再生でその地点から再生、⏭ ライブで最新へ。",
+                            _ => "時刻だけを停止中（過去を指した既定）。流線はその時刻の流場で流れ続けます。計算は裏で継続。▶ 再生で時刻を進める / ⏭ ライブで最新へ。",
                         });
                     ui.label(egui::RichText::new("・").small().color(DIM));
                 }
@@ -781,9 +781,9 @@ fn build_ui(
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let (pause_label, pause_hover) = match view.playback {
-                Playback::Paused => ("▶ 再生", "この地点から履歴を前へ再生します（キー P）。計算は裏で続いています。表示前線に追いつくと自動でライブに戻ります。"),
-                Playback::Replaying => ("⏸ 停止", "再生を止めてこのフレームを凍結します（キー P）。計算は裏で続いています。"),
-                Playback::Live => ("⏸ 停止", "ライブ表示をこのフレームで凍結します（キー P）。計算は裏で続きます。過去を指すと自動で停止します。"),
+                Playback::Paused => ("▶ 再生", "時刻をこの地点から前へ進めます（キー P）。流線はすでにこの時刻の流場で流れています。計算は裏で継続。表示前線に追いつくと自動でライブに戻ります。"),
+                Playback::Replaying => ("⏸ 停止", "時刻の進行を止めます（キー P）。流線はその時刻の流場で流れ続けます。計算は裏で続いています。"),
+                Playback::Live => ("⏸ 停止", "ライブの時刻をこのフレームで止めます（キー P）。流線は流れ続けます。計算は裏で続きます。過去を指すと自動で停止します。"),
             };
             if ui.button(pause_label).on_hover_text(pause_hover).clicked() {
                 view.toggle_playback();
@@ -845,8 +845,8 @@ fn build_ui(
                         / view.replay_speed.max(0.1) as f64;
                     ui.label(egui::RichText::new(format!("再生中 t {:.1} s — あと約 {:.0} 秒でライブ（前線 {:.1} s）", timeline.displayed_time, remaining, timeline.end_time)).small().strong().color(BLUE))
                 }
-                Playback::Paused => ui.label(egui::RichText::new(format!("停止 t {:.1} s — ▶再生でここから再生 / ⏭ライブで最新へ", timeline.displayed_time)).small().strong().color(ORANGE)),
-                Playback::Live => ui.label(egui::RichText::new("ライブ（3秒遅延前線に追従）。過去を指すと停止します").small().color(DIM)),
+                Playback::Paused => ui.label(egui::RichText::new(format!("時刻停止 t {:.1} s — 流線はこの時刻の場で流れています / ▶再生で時刻を進める / ⏭ライブで最新へ", timeline.displayed_time)).small().strong().color(ORANGE)),
+                Playback::Live => ui.label(egui::RichText::new("ライブ（3秒遅延前線に追従）。過去を指すと時刻が止まります（流線は流れ続けます）").small().color(DIM)),
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -910,7 +910,7 @@ fn build_ui(
             ui.separator();
             ui.label(egui::RichText::new("すべての設定は表示のみ。ソルバー・入力データは変更しません。").small().color(DIM));
             ui.label(egui::RichText::new("ショートカット（メイン窓）: 1–7 色分けモード ・ 0 湧昇解除 ・ R 全域表示 ・ B 地形のみ ・ F PNG保存 ・ P 停止/再生 ・ WASD+右ドラッグ カメラ").small().color(DIM));
-            ui.label(egui::RichText::new("ショートカット（このパネル）: ←/→ 1スナップショット移動 ・ Home 先頭 ・ End 戻る（最新） ・ P 停止/再生（過去を指すと停止・計算は常に継続）").small().color(DIM));
+            ui.label(egui::RichText::new("ショートカット（このパネル）: ←/→ 1スナップショット移動 ・ Home 先頭 ・ End 戻る（最新） ・ P 停止/再生（時刻の停止・流線は流れ続ける・計算は常に継続）").small().color(DIM));
         });
     });
 }
@@ -1017,6 +1017,7 @@ fn active_filters_strip(ui: &mut egui::Ui, view: &mut ViewState) {
         Terrain,
         Fraction,
         Resume,
+        TracerFreeze,
     }
     let mut chips: Vec<(String, egui::Color32, Clear)> = Vec::new();
     if view.depth_band.0 > 0.5 || view.depth_band.1 < view.max_depth_m - 0.5 {
@@ -1052,6 +1053,9 @@ fn active_filters_strip(ui: &mut egui::Ui, view: &mut ViewState) {
     if view.playback == Playback::Replaying {
         chips.push(("再生中 → ライブ".to_owned(), BLUE, Clear::Resume));
     }
+    if view.tracer_freeze {
+        chips.push(("流線凍結".to_owned(), ORANGE, Clear::TracerFreeze));
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("いまの表示").small().strong().color(DIM));
         if chips.is_empty() {
@@ -1084,6 +1088,7 @@ fn active_filters_strip(ui: &mut egui::Ui, view: &mut ViewState) {
                     Clear::Terrain => view.set_bathymetry_enabled(false),
                     Clear::Fraction => view.set_fraction(1.0),
                     Clear::Resume => view.go_live(),
+                    Clear::TracerFreeze => view.tracer_freeze = false,
                 }
             }
         }
@@ -1879,6 +1884,8 @@ fn streamline_section(ui: &mut egui::Ui, view: &mut ViewState) {
         ui.add(egui::Slider::new(&mut view.trail_points, 8..=96).text("軌跡の長さ").suffix(" 点"));
         ui.checkbox(&mut view.show_ocean_surface, "海面を表示");
         ui.checkbox(&mut view.show_contours, "等深線を表示");
+        ui.checkbox(&mut view.tracer_freeze, "流線を凍結（PNG撮影用）")
+            .on_hover_text("流線（トレーサー）の動きだけを完全に止めます。既定はオフで、時刻を停止しても流線はその時刻の流場で流れ続けます。静止画を撮るときだけオンにしてください。");
     });
 }
 
@@ -2067,12 +2074,12 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, playback: Playbac
                     let in_ram = timeline.ram_start_time.map(|s| t >= s).unwrap_or(true);
                     if timeline.checkpoint_dir.is_some() && !in_ram {
                         format!(
-                            "過去は保存データから読み込みます（チェックポイント ≈ {:.1} s ごと・緑ティック）。クリック / ドラッグで最近傍の保存点へシーク。▶ 再生で保存点の間を時間補間してなめらかに再生。巻き戻しても計算は裏で続きます。",
+                            "過去は保存データから読み込みます（チェックポイント ≈ {:.1} s ごと・緑ティック）。クリック / ドラッグで最近傍の保存点へシーク。シークした瞬間からその時刻の流線が見えます（時刻が止まっていても流線は流れます）。▶ 再生で保存点の間を時間補間してなめらかに再生。巻き戻しても計算は裏で続きます。",
                             timeline.checkpoint_interval_steps as f64 * timeline.dt_seconds as f64
                         )
                     } else {
                         format!(
-                            "クリック / ドラッグで最近傍のスナップショットへシーク（直近 RAM ≈ {:.2} s ごと）。離した時点で確定。▶ 再生でその地点からなめらかに再生。巻き戻しても計算は裏で続きます。",
+                            "クリック / ドラッグで最近傍のスナップショットへシーク（直近 RAM ≈ {:.2} s ごと）。離した時点で確定。シークした瞬間からその時刻の流線が見えます（時刻が止まっていても流線は流れます）。▶ 再生でその地点からなめらかに再生。巻き戻しても計算は裏で続きます。",
                             timeline.snapshot_interval_steps as f64 * timeline.dt_seconds as f64
                         )
                     }
@@ -2154,7 +2161,7 @@ fn data_structure_section(
         (
             "④", CYAN, "遅延キュー → 表示前線",
             format!("{:.0} s 遅延 ・ 前線 t {:.2} s ・ {} → 表示 t {:.2} s（step {}）", timeline.delay_seconds, timeline.end_time, view.playback.label(), timeline.displayed_time, timeline.displayed_step),
-            "計算の約3秒前が表示可能な最新（前線）。ライブはこれに追従。過去を指すと停止、▶再生で履歴を前へ再生し前線に追いつくとライブへ。キューは常に裏で流れる。",
+            "計算の約3秒前が表示可能な最新（前線）。ライブはこれに追従。過去を指すと時刻停止（流線はその時刻の場で流れる）、▶再生で時刻を前へ進め前線に追いつくとライブへ。キューは常に裏で流れる。",
         ),
         (
             "⑤", GREEN, "生物時計",
@@ -2171,6 +2178,6 @@ fn data_structure_section(
         ui.label(egui::RichText::new(format!("    {note}")).small().color(DIM));
     }
     ui.label(egui::RichText::new(
-        "タイムファインダーはビデオプレイヤー型です。計算は常に進み、表示できるのは3秒遅延前線まで。過去を指すと停止（Paused）、▶再生でその地点から履歴を再生（隣接快照を時間補間）、前線に追いつくと自動でライブへ。⏭ライブ（End）でいつでも最新へ。過去フレームは保存データから読み込みます（💾 保存読込）。生物場は快照に含まれないため停止・再生中は凍結され、ライブ復帰で続きから再開します。",
+        "タイムファインダーはビデオプレイヤー型です。計算は常に進み、表示できるのは3秒遅延前線まで。過去を指すと時刻が停止（Paused）しますが、流線はその時刻の流場で流れ続けるので、シークした瞬間からその時の海流が見えます。▶再生で時刻を前へ進め（隣接快照を時間補間）、前線に追いつくと自動でライブへ。⏭ライブ（End）でいつでも最新へ。過去フレームは保存データから読み込みます（💾 保存読込）。流線を完全に止めたいときは「流線を凍結（PNG撮影用）」をオンにしてください。生物場は快照に含まれないため停止・再生中は凍結され、ライブ復帰で続きから再開します。",
     ).small().color(DIM));
 }
