@@ -27,6 +27,7 @@ use crate::{
     config::Config,
     dataset::TerrainData,
     engine::SimulationEngine,
+    history::{HistoryStore, snapshot_interval_steps},
     river_channel::{self, RiverChannelFile},
     time_finder::TimeFinder,
     view_state::{
@@ -283,10 +284,6 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     }
     let mut last_plankton_source = view.plankton_source;
 
-    let mut history: VecDeque<(u64, f64, s_field::OceanField)> = VecDeque::new();
-    // 履歴リングバッファの容量（パネルのデータ構造表示と共有）。
-    const HISTORY_CAPACITY: usize = 180;
-
     let terrain_mesh = TerrainMesh::from_heightmap_with_scale(
         &heightmap,
         bounds,
@@ -359,7 +356,10 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     let initial_step = engine.step();
     let initial_time = engine.time_seconds();
     let initial_field = engine.snapshot();
-    history.push_back((initial_step, initial_time, initial_field.clone()));
+    // 全履歴ストア: 計算開始から計算前線までの快照をすべて保持する。
+    // 古い快照を破棄しない（計算済み範囲全体を再生できる）。
+    let mut history = HistoryStore::new(&initial_field)?;
+    history.push(initial_step, initial_time, &initial_field);
     let mut displayed_field = initial_field;
     let mut displayed_step = initial_step;
     let mut displayed_time = initial_time;
@@ -378,7 +378,12 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
             })
             .context("シミュレーション計算スレッドを起動できません")?,
     );
-    let snapshot_interval = config.simulation.steps_per_frame.max(1) as u64 * 10;
+    // 快照間隔は「全履歴がメモリ予算に収まる」ように自動調整（破棄なし）。
+    let base_interval = config.simulation.steps_per_frame.max(1) as u64 * 10;
+    let max_steps =
+        (config.simulation.duration_seconds / config.simulation.dt_seconds as f64).ceil() as u64;
+    let snapshot_interval =
+        snapshot_interval_steps(base_interval, max_steps, history.bytes_per_entry());
     let render_delay = Duration::from_secs(3);
     let max_vertices = seed_points.len() * ((config.render.particle_trail_points.max(96) - 1) * 2 + 6);
     let mut gpu_flow = GpuFlowMesh::with_capacity(renderer.device(), max_vertices);
@@ -395,7 +400,12 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
     );
     println!("[6/7] 計算スレッドと描画を分離して起動します（描画遅延3秒 / 最大100 FPS）");
     println!("      コントロールパネル: タブ（観測 / 範囲・深度 / 河川 / 解析 / 地形・保存）・ワンクリック観察（淡水プルーム / 湧昇 / プランクトン / 黒潮流速）・タイムライン");
-    println!("      タイムラインのシークは表示だけの巻き戻し（計算は裏で継続）。End / ⏭ ライブで最新へ追従復帰");
+    println!(
+        "      タイムライン: 全履歴保持（破棄なし）・快照 {} step ごと（≈{:.2} s）・計算済み範囲全体を再生できます",
+        snapshot_interval,
+        snapshot_interval as f64 * config.simulation.dt_seconds as f64
+    );
+    println!("      シークは表示だけの巻き戻し（計算は裏で継続）。End / ⏭ ライブで最新へ追従復帰");
     println!("      ショートカット（メイン窓）: 1-7 観測モード / 0 湧昇解除 / B 地形のみ / F PNG保存 / R 全域 / P 表示停止");
 
     let mut last_frame = Instant::now();
@@ -451,14 +461,14 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
             } if window_id == time_window_id => {
                 let timeline = TimelineInfo {
                     history_len: history.len(),
-                    start_time: history.front().map(|(_, t, _)| *t).unwrap_or(0.0),
-                    end_time: history.back().map(|(_, t, _)| *t).unwrap_or(config.simulation.duration_seconds),
+                    start_time: history.first_time().unwrap_or(0.0),
+                    end_time: history.last_time().unwrap_or(config.simulation.duration_seconds),
                     displayed_time,
                     max_time: config.simulation.duration_seconds.max(1.0),
                     delay_seconds: render_delay.as_secs_f32(),
                     dt_seconds: config.simulation.dt_seconds,
                     snapshot_interval_steps: snapshot_interval,
-                    history_capacity: HISTORY_CAPACITY,
+                    history_bytes: history.memory_bytes() as u64,
                     displayed_step,
                     computed_time: latest_computed_time,
                     start_epoch: bio_start_epoch,
@@ -485,11 +495,12 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 // タイムラインシーク = 表示だけの巻き戻し。ソルバーと履歴の記録は
                 // 裏で続き（計算前線は進み続け）、最新快照への切替・明示的な
                 // ライブ復帰（End / ⏭ ライブ）で遅延キューへの追従を再開する。
-                let history_times: Vec<f64> = history.iter().map(|(_, t, _)| *t).collect();
-                let seek_index = resolve_seek_target(&history_times, displayed_time, &actions, &timeline);
+                // 履歴は全期間保持なので、計算済み範囲のどこへでも戻れる。
+                let seek_index =
+                    resolve_seek_target(history.times(), displayed_time, &actions, &timeline);
                 if let Some(index) = seek_index {
-                    if let Some((step, time, field)) =
-                        history.get(index).map(|(s, t, f)| (*s, *t, (*f).clone()))
+                    if let (Some((step, time)), Some(field)) =
+                        (history.meta(index), history.reconstruct(index))
                     {
                         displayed_field = field;
                         displayed_step = step;
@@ -558,19 +569,10 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     latest_computed_finished = snapshot.finished;
                     let should_push = snapshot.step > 0
                         && snapshot.step / snapshot_interval
-                            > history
-                                .back()
-                                .map(|(step, _, _)| *step / snapshot_interval)
-                                .unwrap_or(0);
+                            > history.last_step().map(|step| step / snapshot_interval).unwrap_or(0);
                     if should_push {
-                        history.push_back((
-                            snapshot.step,
-                            snapshot.time_seconds,
-                            snapshot.field.clone(),
-                        ));
-                        while history.len() > HISTORY_CAPACITY {
-                            history.pop_front();
-                        }
+                        // 追記のみ。古い快照は破棄しない（全履歴保持）。
+                        history.push(snapshot.step, snapshot.time_seconds, &snapshot.field);
                     }
                     delay_queue.push_back(snapshot);
                     while delay_queue.len() > 45 {

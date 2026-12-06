@@ -979,13 +979,11 @@ pub struct SurfaceSalinityStats {
 
 /// タイムライン上の位置の状態（全範囲スライダーのゾーン表示・ツールチップ用）。
 ///
-/// スライダーは常にシミュレーション全体 [0, max_time] を表し、
-/// 実際にシークできるのは履歴バッファの窓（Seekable）だけ。
+/// スライダーは常にシミュレーション全体 [0, max_time] を表す。
+/// 履歴は全期間保持（破棄なし）なので、計算済み範囲はまるごとシーク可能。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimelineZone {
-    /// 計算済みだが履歴リングバッファから破棄された（シーク不可 → 最古へ）。
-    Discarded,
-    /// 履歴バッファの窓内（シーク可能）。
+    /// 全履歴の中（シーク可能・過去をそのまま再生）。
     Seekable,
     /// 計算済みだが次のスナップショット未到着（シーク不可 → 最新快照へ）。
     ComputedPending,
@@ -997,8 +995,9 @@ pub enum TimelineZone {
 ///
 /// 3つの時計の構造をパネルに明示するためのデータ:
 /// - **ソルバー時計**: `dt_seconds` × step → `computed_time`（計算済み最新）。
-/// - **履歴バッファ**: `snapshot_interval_steps` ごとに保存・最大
-///   `history_capacity` 点のリング → シーク可能窓 [`start_time`, `end_time`]。
+/// - **全履歴**: `snapshot_interval_steps` ごとに保存・**破棄なし**。
+///   計算開始 [`start_time`] から最新快照 [`end_time`] までまるごと再生可能。
+///   間隔は全履歴がメモリ予算（`history_bytes` で可視化）に収まるよう自動調整。
 /// - **表示時計**: 遅延キュー（`delay_seconds`）を通った `displayed_time`。
 ///   過去表示（Review）中は履歴の快照を指し、計算と履歴の記録は裏で続く。
 /// 生物時計（加速された別時計）は `PanelStats.bio` 側が持つ。
@@ -1014,8 +1013,8 @@ pub struct TimelineInfo {
     pub dt_seconds: f32,
     /// 履歴スナップショットの間隔 [ステップ]。
     pub snapshot_interval_steps: u64,
-    /// 履歴リングバッファの容量 [点]。
-    pub history_capacity: usize,
+    /// 全履歴のおおよそのメモリ使用量 [bytes]（破棄なし・追記のみ）。
+    pub history_bytes: u64,
     /// 表示中のステップ番号。
     pub displayed_step: u64,
     /// 計算済みの最新時刻 [s]（表示より先行する）。
@@ -1044,8 +1043,9 @@ impl TimelineInfo {
         self.total_fraction(self.computed_time)
     }
 
-    /// 時刻 t をシーク可能窓 [start_time, end_time] にクランプする。
-    /// 未計算・履歴破棄ゾーンへのドラッグはここの端にスナップする。
+    /// 時刻 t を再生可能範囲 [start_time, end_time] にクランプする。
+    /// 履歴は全期間保持なので、未計算ゾーンへのドラッグだけが
+    /// 計算前線（最新快照）にスナップする。
     pub fn clamp_to_seekable(&self, t: f64) -> f64 {
         let hi = self.end_time.max(self.start_time);
         t.clamp(self.start_time, hi)
@@ -1056,17 +1056,16 @@ impl TimelineInfo {
         fraction.clamp(0.0, 1.0) as f64 * self.max_time.max(1.0e-9)
     }
 
-    /// 目標時刻を、シーク可能窓へクランプした全範囲スライダーの
+    /// 目標時刻を、再生可能範囲へクランプした全範囲スライダーの
     /// seek fraction（0–1）に変換する。
     pub fn seek_fraction_for_time(&self, t: f64) -> f32 {
         (self.clamp_to_seekable(t) / self.max_time.max(1.0e-9)).clamp(0.0, 1.0) as f32
     }
 
     /// 時刻 t がスライダーのどのゾーンにあるか（ホバー説明用）。
+    /// 履歴は全期間保持なので、計算済み範囲はすべて Seekable。
     pub fn zone_at(&self, t: f64) -> TimelineZone {
-        if t < self.start_time {
-            TimelineZone::Discarded
-        } else if t <= self.end_time {
+        if t <= self.end_time {
             TimelineZone::Seekable
         } else if t <= self.computed_time {
             TimelineZone::ComputedPending
@@ -1110,11 +1109,11 @@ pub struct UiActions {
 /// パネルのシーク操作を履歴スナップショットの添字に解決する（表示専用）。
 ///
 /// 計算と履歴は一切変更しない。計算中に巻き戻してもソルバーは進み続け、
-/// シークは「表示する快照」だけを切り替える。
+/// シークは「表示する快照」だけを切り替える。履歴は全期間保持。
 /// - `seek_latest` → 最新快照（ライブ追従への復帰）
-/// - `seek_start` → 最古快照
-/// - `seek_relative` → 表示中時刻から ±n（履歴から落ちていたら最近傍から）
-/// - `seek_fraction` → 全範囲スライダー位置 → シーク可能窓へクランプ → 最近傍
+/// - `seek_start` → 最古快照（計算開始時点）
+/// - `seek_relative` → 表示中時刻から ±n（ライブ表示は快照間の時刻もあるので最近傍から）
+/// - `seek_fraction` → 全範囲スライダー位置 → 再生可能範囲へクランプ → 最近傍
 ///
 /// 移動先がない（履歴が空・相対移動が端に張り付く）場合は None。
 pub fn resolve_seek_target(
@@ -1670,7 +1669,7 @@ mod tests {
             delay_seconds: 3.0,
             dt_seconds: 0.01,
             snapshot_interval_steps: 10,
-            history_capacity: 180,
+            history_bytes: 12 * 672_000,
             displayed_step: 1500,
             computed_time: 23.0,
             start_epoch: Some(1_567_630_800.0),
@@ -1686,24 +1685,26 @@ mod tests {
     fn timeline_seek_clamps_to_computed_window() {
         let timeline = TimelineInfo {
             history_len: 12,
-            start_time: 10.0,
+            start_time: 0.0,
             end_time: 20.0,
             displayed_time: 15.0,
             max_time: 100.0,
             delay_seconds: 3.0,
             dt_seconds: 0.01,
             snapshot_interval_steps: 10,
-            history_capacity: 180,
+            history_bytes: 12 * 672_000,
             displayed_step: 1500,
             computed_time: 23.0,
             start_epoch: None,
         };
-        // 全範囲スライダー: 右端は計算予定の総時間。シークは窓内だけ。
-        assert_eq!(timeline.clamp_to_seekable(5.0), 10.0, "履歴破棄ゾーン → 最古");
-        assert_eq!(timeline.clamp_to_seekable(15.0), 15.0, "窓内はそのまま");
+        // 全範囲スライダー: 右端は計算予定の総時間。履歴は全期間保持なので
+        // 計算済み範囲（0–最新快照）はどこでもシークできる。
+        assert_eq!(timeline.clamp_to_seekable(5.0), 5.0, "過去も破棄されずそのままシークできる");
+        assert_eq!(timeline.clamp_to_seekable(0.0), 0.0, "計算開始時点も再生できる");
+        assert_eq!(timeline.clamp_to_seekable(15.0), 15.0, "範囲内はそのまま");
         assert_eq!(timeline.clamp_to_seekable(90.0), 20.0, "未計算ゾーン → 最新快照");
         assert!((timeline.seek_fraction_for_time(90.0) - 0.20).abs() < 1.0e-6);
-        assert!((timeline.seek_fraction_for_time(5.0) - 0.10).abs() < 1.0e-6);
+        assert!((timeline.seek_fraction_for_time(5.0) - 0.05).abs() < 1.0e-6);
         assert!((timeline.time_at_total_fraction(0.5) - 50.0).abs() < 1.0e-9);
         assert!((timeline.computed_fraction() - 0.23).abs() < 1.0e-6);
     }
@@ -1712,31 +1713,28 @@ mod tests {
     fn timeline_zones_explain_seekability() {
         let timeline = TimelineInfo {
             history_len: 12,
-            start_time: 10.0,
+            start_time: 0.0,
             end_time: 20.0,
             displayed_time: 15.0,
             max_time: 100.0,
             delay_seconds: 3.0,
             dt_seconds: 0.01,
             snapshot_interval_steps: 10,
-            history_capacity: 180,
+            history_bytes: 12 * 672_000,
             displayed_step: 1500,
             computed_time: 23.0,
             start_epoch: None,
         };
-        assert_eq!(timeline.zone_at(5.0), TimelineZone::Discarded);
-        assert_eq!(timeline.zone_at(10.0), TimelineZone::Seekable);
+        // 履歴は全期間保持。計算済み範囲はすべてシーク可能（破棄ゾーンなし）。
+        assert_eq!(timeline.zone_at(0.0), TimelineZone::Seekable);
+        assert_eq!(timeline.zone_at(5.0), TimelineZone::Seekable);
         assert_eq!(timeline.zone_at(20.0), TimelineZone::Seekable);
         assert_eq!(timeline.zone_at(22.0), TimelineZone::ComputedPending);
         assert_eq!(timeline.zone_at(50.0), TimelineZone::Uncomputed);
-        // 起動直後（窓が 0 から）には破棄ゾーンがない。
-        let mut early = timeline.clone();
-        early.start_time = 0.0;
-        early.end_time = 2.0;
-        early.computed_time = 2.5;
-        assert_eq!(early.zone_at(0.0), TimelineZone::Seekable);
-        assert_eq!(early.zone_at(2.2), TimelineZone::ComputedPending);
-        assert_eq!(early.zone_at(3.0), TimelineZone::Uncomputed);
+        // チェックポイント再開 runs では開始時点より前も最新側へクランプされる。
+        let mut resumed = timeline.clone();
+        resumed.start_time = 10.0;
+        assert_eq!(resumed.clamp_to_seekable(2.0), 10.0, "再開 run の開始前 → 最古快照");
     }
 
     #[test]
@@ -1760,7 +1758,7 @@ mod tests {
             delay_seconds: 3.0,
             dt_seconds: 0.01,
             snapshot_interval_steps: 10,
-            history_capacity: 180,
+            history_bytes: 5 * 672_000,
             displayed_step: 1500,
             computed_time: 23.0,
             start_epoch: None,
@@ -1785,13 +1783,13 @@ mod tests {
         // 端に張り付いたら移動なし（None）。
         assert_eq!(resolve_seek_target(&times, 20.0, &forward, &timeline), None);
         assert_eq!(resolve_seek_target(&times, 10.0, &back, &timeline), None);
-        // 表示中の快照が履歴リングから落ちていたら最近傍（最古）から数える。
+        // 表示時刻が快照間（ライブ表示）なら最近傍から数える。
         assert_eq!(resolve_seek_target(&times, 2.0, &forward, &timeline), Some(1));
-        // スライダー位置はシーク可能窓にクランプされて最近傍へ。
+        // スライダー位置は再生可能範囲にクランプされて最近傍へ。
         let future = UiActions { seek_fraction: Some(0.9), ..UiActions::default() };
         assert_eq!(resolve_seek_target(&times, 15.0, &future, &timeline), Some(4), "未計算 → 最新快照");
-        let discarded = UiActions { seek_fraction: Some(0.02), ..UiActions::default() };
-        assert_eq!(resolve_seek_target(&times, 15.0, &discarded, &timeline), Some(0), "履歴破棄 → 最古");
+        let before_start = UiActions { seek_fraction: Some(0.02), ..UiActions::default() };
+        assert_eq!(resolve_seek_target(&times, 15.0, &before_start, &timeline), Some(0), "開始前（再開 run）→ 最古");
         let middle = UiActions { seek_fraction: Some(0.13), ..UiActions::default() };
         assert_eq!(resolve_seek_target(&times, 15.0, &middle, &timeline), Some(1), "13 s → 12.5 s 快照");
         // 履歴が空なら何もしない。

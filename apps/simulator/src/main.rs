@@ -10,6 +10,7 @@ mod river_series;
 mod engine;
 mod generator_cli;
 mod grid_builder;
+mod history;
 mod source_bundle;
 mod render;
 mod time_finder;

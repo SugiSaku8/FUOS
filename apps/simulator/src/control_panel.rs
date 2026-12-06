@@ -774,7 +774,7 @@ fn build_ui(
             if ui.button(pause_label).on_hover_text(pause_hover).clicked() {
                 view.toggle_playback();
             }
-            if ui.button("⏮ 先頭").on_hover_text("履歴バッファの最古時点へ戻ります（Home キー）。計算は止まりません。").clicked() {
+            if ui.button("⏮ 先頭").on_hover_text("計算開始時点（t=0）へ戻ります（Home キー）。履歴は全期間保持なので必ず戻れます。計算は止まりません。").clicked() {
                 actions.seek_start = true;
             }
             if ui.button("◀ 前").on_hover_text("1 スナップショット前へ（← キー）。計算は止まりません。").clicked() {
@@ -817,18 +817,16 @@ fn build_ui(
                     "過去表示 t {:.1} s — 計算は継続中（t {:.1} s まで）。⏭ ライブ / End で追従復帰",
                     timeline.displayed_time, timeline.computed_time
                 )).small().strong().color(BLUE));
-                if timeline.displayed_time < timeline.start_time {
-                    ui.label(egui::RichText::new("表示中の快照は履歴から落ちましたが、表示は続きます").small().color(DIM));
-                }
             }
-            ui.label(egui::RichText::new("シーク可能").small().strong().color(CYAN));
+            ui.label(egui::RichText::new("再生可能").small().strong().color(CYAN));
             ui.label(egui::RichText::new(format!("{:.1}–{:.1} s", timeline.start_time, timeline.end_time)).small().monospace().color(CYAN));
             ui.label(egui::RichText::new(format!(
-                "（履歴 {}/{} 点 ・ {} step ごと ・ 遅延 {:.0} s）",
-                timeline.history_len, timeline.history_capacity,
-                timeline.snapshot_interval_steps, timeline.delay_seconds
+                "（履歴 {} 点 ・ 全期間保持 ・ 約 {:.2} s ごと ・ 遅延 {:.0} s）",
+                timeline.history_len,
+                timeline.snapshot_interval_steps as f64 * timeline.dt_seconds as f64,
+                timeline.delay_seconds
             )).small().color(DIM));
-            ui.label(egui::RichText::new("暗い部分＝未計算 ・ 灰色＝履歴破棄。そこへドラッグしてもシーク可能範囲にスナップします。").small().color(DIM));
+            ui.label(egui::RichText::new("暗い部分＝未計算。過去は破棄されないので、計算済みならどこへでも戻れます。").small().color(DIM));
         });
         egui::CollapsingHeader::new(
             egui::RichText::new("データ構造と時計（データの流れ）").small().strong().color(DIM),
@@ -1844,9 +1842,9 @@ fn streamline_section(ui: &mut egui::Ui, view: &mut ViewState) {
 /// 全範囲タイムライン（右端 = 計算する時間全体）。
 ///
 /// スライダーは常にシミュレーション全体 [0, max_time] を表す。橙の線が
-/// 「計算前線」で、その中の明るいシアン帯（履歴バッファの窓）だけが
-/// シーク可能。未計算（暗）や履歴破棄（灰ハッチ）へドラッグしても、
-/// 離した時点で窓の端（最新／最古のスナップショット）にクランプする。
+/// 「計算前線」。履歴は全期間保持なので、計算済み範囲（0 → 計算前線）は
+/// まるごと再生可能（明るいシアン帯）。
+/// 未計算（暗）へドラッグしても、離した時点で計算前線にクランプする。
 /// シークは表示だけの巻き戻しで、計算と履歴の記録は裏で続く。
 fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, playback: Playback, actions: &mut UiActions) {
     let track_height = 34.0;
@@ -1867,24 +1865,10 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, playback: Playbac
         painter.rect_filled(computed, egui::CornerRadius::same(6), ORANGE.gamma_multiply(0.07));
     }
 
-    // 履歴破棄ゾーン（計算済みだがリングバッファから落ちた）= 灰ハッチ。
+    // 再生可能範囲（全履歴・破棄なし）= 明るいシアン帯。計算開始から
+    // 最新快照までを覆い、計算が進むと右へ伸びる。表示位置まで進捗を塗る。
     let win_l = x_of(timeline.start_time);
     let win_r = x_of(timeline.end_time).max(win_l + 2.0);
-    if win_l > track.left() + 0.5 {
-        let discarded = egui::Rect::from_min_max(track.min, egui::pos2(win_l, track.bottom()));
-        painter.rect_filled(discarded, egui::CornerRadius::same(6), egui::Color32::from_rgb(26, 32, 40));
-        let hatch = egui::Stroke::new(1.0, LINE.gamma_multiply(0.7));
-        let mut x = discarded.left() + 4.0;
-        while x < discarded.right() - 2.0 {
-            painter.line_segment(
-                [egui::pos2(x, track.bottom() - 3.0), egui::pos2((x + 7.0).min(discarded.right() - 1.0), track.top() + 3.0)],
-                hatch,
-            );
-            x += 12.0;
-        }
-    }
-
-    // シーク可能窓（履歴バッファ）= 明るいシアン帯。表示位置まで進捗を塗る。
     let window = egui::Rect::from_min_max(
         egui::pos2(win_l, track.top() + 2.0),
         egui::pos2(win_r, track.bottom() - 2.0),
@@ -1994,23 +1978,26 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, playback: Playbac
 
     // ホバーのツールチップ: 時刻・step 概算・ゾーンの説明（なぜクランプされるか）。
     if let Some((t, zone)) = hover {
-        let note = match zone {
-            TimelineZone::Seekable => format!(
-                "クリック / ドラッグで最近傍のスナップショットへシーク（{} step ごと）。離した時点で確定します。巻き戻しても計算は裏で続きます。",
-                timeline.snapshot_interval_steps
-            ),
-            TimelineZone::Discarded => format!(
-                "履歴は破棄済みです（リングバッファ最大 {} 点）。離すと最古（{:.1} s）へシークします。",
-                timeline.history_capacity, timeline.start_time
-            ),
-            TimelineZone::ComputedPending => format!(
-                "計算直後でスナップショット未到着です。離すと最新快照（{:.1} s）へシークします。",
-                timeline.end_time
-            ),
-            TimelineZone::Uncomputed => format!(
-                "未計算です（計算は {:.1} / {:.0} s まで）。離すと最新快照へシークします。",
-                timeline.computed_time, timeline.max_time
-            ),
+        let note = if t < timeline.start_time {
+            format!(
+                "この run の開始（{:.1} s）より前です（チェックポイント再開）。離すと最古の快照へシークします。",
+                timeline.start_time
+            )
+        } else {
+            match zone {
+                TimelineZone::Seekable => format!(
+                    "クリック / ドラッグで最近傍のスナップショットへシーク（約 {:.2} s ごと）。離した時点で確定します。巻き戻しても計算は裏で続き、過去は破棄されません。",
+                    timeline.snapshot_interval_steps as f64 * timeline.dt_seconds as f64
+                ),
+                TimelineZone::ComputedPending => format!(
+                    "計算直後でスナップショット未到着です。離すと最新快照（{:.1} s）へシークします。",
+                    timeline.end_time
+                ),
+                TimelineZone::Uncomputed => format!(
+                    "未計算です（計算は {:.1} / {:.0} s まで）。離すと最新快照へシークします。",
+                    timeline.computed_time, timeline.max_time
+                ),
+            }
         };
         response.on_hover_text(format!("t ≈ {:.2} s ・ step ≈ {}\n{}", t, timeline.estimate_step(t), note));
     }
@@ -2018,7 +2005,7 @@ fn timeline_widget(ui: &mut egui::Ui, timeline: &TimelineInfo, playback: Playbac
 
 /// データ構造と3つの時計の説明（ライブ値付き）。
 ///
-/// HYCOM 快照 → ソルバー → 履歴リングバッファ → 遅延キュー → 表示、
+/// HYCOM 快照 → ソルバー → 全履歴（破棄なし）→ 遅延キュー → 表示、
 /// そして別時計の生物時間、というデータの流れを番号付きで示す。
 fn data_structure_section(
     ui: &mut egui::Ui,
@@ -2042,9 +2029,9 @@ fn data_structure_section(
             "裏のスレッドが表示より先行して計算する。タイムファインダーを巻き戻しても止まらず・戻らない。橙線が計算前線。",
         ),
         (
-            "③", GREEN, "履歴バッファ",
-            format!("{} step ごとに快照 ・ リング最大 {} 点 → 現在 {} 点（{:.1}–{:.1} s）", timeline.snapshot_interval_steps, timeline.history_capacity, timeline.history_len, timeline.start_time, timeline.end_time),
-            "スライダーの明るいシアン帯。全体は 0 → 総時間だが、シークできるのはこの窓だけ。",
+            "③", GREEN, "全履歴（破棄なし）",
+            format!("{} step ごと（≈{:.2} s）に快照 ・ {} 点 ・ {:.1}–{:.1} s を全保持 ・ 約 {:.0} MB", timeline.snapshot_interval_steps, timeline.snapshot_interval_steps as f64 * timeline.dt_seconds as f64, timeline.history_len, timeline.start_time, timeline.end_time, timeline.history_bytes as f64 / (1024.0 * 1024.0)),
+            "スライダーの明るいシアン帯。計算済みはすべてそのまま再生でき、何も破棄しません。間隔は全履歴がメモリ予算に収まるよう自動調整。",
         ),
         (
             "④", CYAN, "遅延キュー",
