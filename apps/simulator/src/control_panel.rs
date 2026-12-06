@@ -22,14 +22,15 @@ use winit::{
 };
 
 use s_renderer::flow_display::{
-    origin_depth_color, plankton_color, salinity_color, speed_color, temperature_anomaly_color,
-    vertical_color,
+    detritus_color, nutrient_color, origin_depth_color, plankton_color, salinity_color,
+    silicate_color, speed_color, temperature_anomaly_color, vertical_color,
 };
 use s_renderer::{BathymetryPalette, LandStyle, SectionAxis, SectionColor};
 
 use crate::view_state::{
-    BandPreset, PanelStats, PanelTab, PlanktonSource, Playback, REPLAY_SPEEDS, RiverInfo, TimelineInfo,
-    TimelineZone, UiActions, ViewMode, ViewState,
+    BandPreset, PanelStats, PanelTab, PlanktonSource, Playback, REPLAY_SPEEDS, RiverInfo,
+    SECTION_DETRITUS_REFERENCE_MMOL, SECTION_NUTRIENT_REFERENCE_MMOL, SECTION_SILICATE_REFERENCE_MMOL,
+    TimelineInfo, TimelineZone, UiActions, ViewMode, ViewState,
 };
 use s_bio::{CHL_MG_TO_MMOL_N, date_string_from_epoch};
 
@@ -947,7 +948,7 @@ fn preset_strip(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats) {
             (
                 "プランクトン",
                 ViewMode::Plankton.accent(),
-                "プランクトンモード＋表層Pヒートマップ＋観測初期化NPZD+Si＋時間加速を一度に設定し、表層バンドへ切り替えます。実水温・実塩分・太陽光・河川栄養塩に駆動されます。",
+                "プランクトンモード＋P ボリューム表示（全層）＋鉛直断面（P 背景・w 矢印）＋観測初期化 NPZD+Si＋時間加速を一度に設定し、全層バンドへ切り替えます。表層・亜表層・中層のブルームと沈降・深層栄養塩を 3次元で観察。実水温・実塩分・太陽光・河川栄養塩・海底再鉱化に駆動されます。",
             ),
         ];
         for (index, (label, accent, hover)) in presets.iter().enumerate() {
@@ -1197,7 +1198,7 @@ fn legend(ui: &mut egui::Ui, view: &mut ViewState) {
                     ui.label(egui::RichText::new(format!("{:.1} mmol/m³", reference)).small().monospace().color(GREEN));
                 });
             });
-            ui.label(egui::RichText::new("ブルームが黄緑で光ります。衛星クロロフィル観測があれば初期場は観測アンカー（以深は仮定プロファイル）。データソースはプランクトンセクションで切替できます。").small().color(DIM));
+            ui.label(egui::RichText::new("ブルームが黄緑で光ります。粒子は自身の深さの濃度で色付き（表層だけではない）。ボリューム表示・鉛直断面（P/D/N/Si）・鉛直プロファイルで 3次元構造を観察できます。初期場は衛星観測アンカー（以深は仮定）。データソースはプランクトンセクションで切替。").small().color(DIM));
         }
         ViewMode::Salinity => {
             let lo = view.salinity_min_psu;
@@ -1607,14 +1608,14 @@ fn upwelling_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats
 /// 太陽光（季節・昼夜）・河川栄養塩に駆動される NPZD+Si モデル。
 /// アンカー後の時間発展はモデルであることを明記する。
 fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats, actions: &mut UiActions) {
-    header(ui, "表層プランクトン（NPZD+Si ・ 衛星観測アンカー）", |ui| {
+    header(ui, "プランクトン（NPZD+Si ・ 3次元 ・ 衛星観測アンカー）", |ui| {
         let preset = egui::Button::new(
-            egui::RichText::new("▶ プランクトン観察を開始（ワンクリック設定）").strong().size(14.0).color(egui::Color32::WHITE),
+            egui::RichText::new("▶ プランクトン 3D 観察を開始（ワンクリック設定）").strong().size(14.0).color(egui::Color32::WHITE),
         )
         .fill(GREEN.gamma_multiply(0.30))
         .stroke(egui::Stroke::new(1.0, GREEN));
         if ui.add(preset).on_hover_text(
-            "プランクトンモード・表層Pヒートマップ・観測初期化NPZD+Si・時間加速を一度に設定し、表層バンド（0–200m）へ切り替えます。",
+            "プランクトンモード・P ボリューム表示（全層カーテン）・鉛直断面（P 背景・w 矢印）・観測初期化 NPZD+Si・時間加速を一度に設定し、全層バンドへ切り替えます。表層だけでなく亜表層・中層のブルーム、砕屑物の沈降、深層栄養塩の蓄積を立体的に観察できます。",
         ).clicked() {
             view.apply_plankton_preset();
         }
@@ -1683,6 +1684,8 @@ fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats,
                 .on_hover_text("太陽幾何から瞬間 PAR を計算し、夜は成長ゼロ。オフなら日平均 PAR を使う。");
             ui.checkbox(&mut view.bio_photoacclimation, "光順応")
                 .on_hover_text("経験光の指数移動平均（τ≈2日）に実効 I_opt が追従。弱光に順応した群が亜表層で有利になります。");
+            ui.checkbox(&mut view.bio_benthic_return, "海底再鉱化")
+                .on_hover_text("沈降で海底に届いた有機物・珪酸殻を堆積物フラッフ層にため、温度依存で底層の N・Si へ戻します。浅い湾でも「表層生産→沈降→海底再生→湧昇で再供給」の 3次元ループが閉じます。オフで従来どおり埋没は損失。");
         });
         ui.label(egui::RichText::new(
             "水温はソルバーの実場（Q10=2）。塩分は淡水プルームと連動: コアは耐性＋濁度で成長抑制、施肥されたプルーム縁でブルーム。河川タブの「河口ブルーム」ボタンで観察できます。",
@@ -1702,9 +1705,17 @@ fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats,
             });
         });
         ui.separator();
-        ui.checkbox(&mut view.show_plankton_map, "表層 P ヒートマップを 3D 表示");
+        ui.checkbox(&mut view.show_plankton_map, "P ヒートマップを 3D 表示");
         ui.add_enabled_ui(view.show_plankton_map, |ui| {
-            ui.add(egui::Slider::new(&mut view.plankton_map_depth_m, 0.0..=500.0).text("マップの深さ").suffix(" m").max_decimals(0));
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut view.plankton_map_volume, false, "単一層");
+                ui.radio_value(&mut view.plankton_map_volume, true, "ボリューム（全層）");
+            });
+            if view.plankton_map_volume {
+                ui.label(egui::RichText::new("深度バンド内の全層にカーテンを敷き、ブルームを実際の深さに描きます（低濃度の水は透明）。亜表層・中層の構造も立体で見えます。").small().color(DIM));
+            } else {
+                ui.add(egui::Slider::new(&mut view.plankton_map_depth_m, 0.0..=500.0).text("マップの深さ").suffix(" m").max_decimals(0));
+            }
         });
         ui.add(egui::Slider::new(&mut view.plankton_reference_mmol, 0.2..=5.0).text("色スケール").suffix(" mmol/m³").max_decimals(1));
         ui.add(egui::Slider::new(&mut view.plankton_gate_mmol, 0.0..=3.0).text("ブルーム抽出しきい値").suffix(" mmol/m³").max_decimals(2));
@@ -1737,6 +1748,17 @@ fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats,
             ui.label(egui::RichText::new(format!("在庫 N {:.0} / Si {:.0} kmol", bio.total_n, bio.total_si)).small().monospace().color(DIM))
                 .on_hover_text("体積重み付き総在庫。反応項は N・Si とも厳密保存ですが、開境界・沈降埋没・河川施肥で増減します。");
         });
+        // 3次元診断: 亜表層極大（DCM）・有光層深度・堆積物フラッフ層・恒久埋没。
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("DCM {:.0} m", bio.dcm_depth_m)).small().monospace().color(GREEN))
+                .on_hover_text("亜表層クロロフィル極大（層平均 P が最大の深さ）。0 = 表層が最大。光と栄養塩のトレードオフで決まる鉛直構造の指標。");
+            ui.label(egui::RichText::new(format!("有光層 {:.0} m", bio.euphotic_depth_m)).small().monospace().color(CYAN))
+                .on_hover_text("中央水柱で PAR が海面の 1% になる深さ。夜は 0。この深さ以深では成長できない。");
+            ui.label(egui::RichText::new(format!("堆積物 N {:.1} kmol", bio.sediment_n_kmol)).small().monospace().color(ORANGE))
+                .on_hover_text("海底フラッフ層にたまっている有機 N（再鉱化待ち）。沈降 → 海底再生のループの中間プール。");
+            ui.label(egui::RichText::new(format!("恒久埋没 N {:.1}", bio.buried_n_kmol)).small().monospace().color(DIM))
+                .on_hover_text("海底再鉱化で戻らず深部堆積物へ抜けた N の累計 [kmol]。これが系の正味の損失。");
+        });
         ui.label(egui::RichText::new(format!(
             "クロロフィル換算: 平均 {:.2} / 最大 {:.2} mg/m³（C:Chl={:.0}・Redfield 比の仮定換算）",
             chl_mean, chl_max, c_chl_ratio
@@ -1758,6 +1780,8 @@ fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats,
             }
             painter.text(egui::pos2(rect.right() - 3.0, rect.top() + 2.0), egui::Align2::RIGHT_TOP, format!("max {:.2}", max), egui::FontId::monospace(9.0), DIM);
         }
+        // 鉛直プロファイル（P/D/N）— 3次元構造のチャート。
+        bio_profile_chart(ui, view, stats);
         let reset_label = match view.plankton_source {
             PlanktonSource::Npz => "生物をリセット（モデル初期値へ）",
             _ => "生物をリセット（観測アンカーへ）",
@@ -1767,11 +1791,89 @@ fn plankton_section(ui: &mut egui::Ui, view: &mut ViewState, stats: &PanelStats,
         }
         let note = match view.plankton_source {
             PlanktonSource::Observation => "衛星観測スナップショット（固定）。時間発展はありません。衛星は表層のみで、以深は仮定プロファイルです。ソルバー・海流データは変更しません。",
-            PlanktonSource::NpzAnchored => "初期場は衛星観測アンカー。その後の時間発展は NPZD+Si モデル（観測ではない）。栄養塩 N・ケイ酸 Si・動物 Z・砕屑物 D はモデル値。タイムラインシーク時は観測初期場へ戻ります。",
+            PlanktonSource::NpzAnchored => "初期場は衛星観測アンカー。その後の時間発展は NPZD+Si モデル（観測ではない）。栄養塩 N・ケイ酸 Si・動物 Z・砕屑物 D はモデル値。過去表示中は生物場は凍結し、ライブ復帰で続きから再開します。",
             PlanktonSource::Npz => "プランクトンは海流・実水温・実塩分・太陽光・河川栄養塩に駆動されるモデル値で、観測ではありません。ソルバー・入力データは変更しません。",
         };
         ui.label(egui::RichText::new(note).small().color(DIM));
     });
+}
+
+/// 生物の鉛直プロファイルチャート（P/D/N の層別水平平均）。
+///
+/// 3次元の NPZD+Si 場を「どの深さに何がどれだけあるか」で見る。
+/// 緑=P（植物）・橙=D（砕屑物）・青=N（栄養塩）。亜表層極大（DCM）と
+/// 有光層深度をマーカーで重ね、深度バンドを青帯で示す。すべて表示専用。
+fn bio_profile_chart(ui: &mut egui::Ui, view: &ViewState, stats: &PanelStats) {
+    let profile = &stats.bio_profile;
+    if profile.is_empty() {
+        ui.label(egui::RichText::new("鉛直プロファイル是集計中です（約0.5秒ごとに更新）。").small().color(DIM));
+        return;
+    }
+    let max_depth = profile.last().map(|l| l.depth_m).unwrap_or(view.max_depth_m).max(1.0);
+    let max_p = profile.iter().map(|l| l.mean_p).fold(0.1_f32, f32::max);
+    let max_d = profile.iter().map(|l| l.mean_d).fold(0.05_f32, f32::max);
+    let max_n = profile.iter().map(|l| l.mean_n).fold(1.0_f32, f32::max);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 160.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(6), TROUGH);
+    let left = rect.left() + 46.0;
+    let right = rect.right() - 10.0;
+    let width = (right - left).max(1.0);
+    let y_of = |depth: f32| rect.top() + 8.0 + (depth / max_depth).clamp(0.0, 1.0) * (rect.height() - 16.0);
+    // 深度バンドの青帯。
+    let band = egui::Rect::from_min_max(
+        egui::pos2(left, y_of(view.depth_band.0)),
+        egui::pos2(right, y_of(view.depth_band.1)),
+    );
+    painter.rect_filled(band, egui::CornerRadius::ZERO, CYAN.gamma_multiply(0.08));
+    // 層ごとの 3 本バー（P/D/N を少しずらして重ねる）。
+    for layer in profile {
+        if layer.water_cells == 0 {
+            continue;
+        }
+        let y = y_of(layer.depth_m);
+        let pw = width * (layer.mean_p / max_p).clamp(0.0, 1.0);
+        painter.line_segment([egui::pos2(left, y - 2.5), egui::pos2(left + pw, y - 2.5)], egui::Stroke::new(2.0, GREEN));
+        let dw = width * (layer.mean_d / max_d).clamp(0.0, 1.0);
+        painter.line_segment([egui::pos2(left, y), egui::pos2(left + dw, y)], egui::Stroke::new(2.0, ORANGE));
+        let nw = width * (layer.mean_n / max_n).clamp(0.0, 1.0);
+        painter.line_segment([egui::pos2(left, y + 2.5), egui::pos2(left + nw, y + 2.5)], egui::Stroke::new(2.0, BLUE));
+    }
+    // DCM（緑破線）と有光層（シアン破線）のマーカー。
+    let dcm_y = y_of(stats.bio.dcm_depth_m);
+    for x in (left as i32..right as i32).step_by(8) {
+        painter.line_segment([egui::pos2(x as f32, dcm_y), egui::pos2((x + 4) as f32, dcm_y)], egui::Stroke::new(1.0, GREEN.gamma_multiply(0.7)));
+    }
+    painter.text(egui::pos2(right, dcm_y - 2.0), egui::Align2::RIGHT_BOTTOM, format!("DCM {:.0}m", stats.bio.dcm_depth_m), egui::FontId::monospace(9.0), GREEN);
+    if stats.bio.euphotic_depth_m > 0.0 {
+        let ez_y = y_of(stats.bio.euphotic_depth_m);
+        for x in (left as i32..right as i32).step_by(8) {
+            painter.line_segment([egui::pos2(x as f32, ez_y), egui::pos2((x + 4) as f32, ez_y)], egui::Stroke::new(1.0, CYAN.gamma_multiply(0.7)));
+        }
+        painter.text(egui::pos2(left + 2.0, ez_y + 2.0), egui::Align2::LEFT_TOP, format!("有光層 {:.0}m", stats.bio.euphotic_depth_m), egui::FontId::monospace(9.0), CYAN);
+    }
+    painter.text(egui::pos2(rect.left() + 4.0, rect.top() + 8.0), egui::Align2::LEFT_CENTER, "0 m", egui::FontId::monospace(10.0), DIM);
+    painter.text(egui::pos2(rect.left() + 4.0, rect.bottom() - 8.0), egui::Align2::LEFT_CENTER, format!("{:.0} m", max_depth), egui::FontId::monospace(10.0), DIM);
+    // ホバー: 最近傍層の値。
+    let hovered = response.hover_pos().and_then(|pointer| {
+        let depth = ((pointer.y - rect.top() - 8.0) / (rect.height() - 16.0)).clamp(0.0, 1.0) * max_depth;
+        profile.iter().filter(|l| l.water_cells > 0).min_by(|a, b| (a.depth_m - depth).abs().total_cmp(&(b.depth_m - depth).abs()))
+    });
+    if let Some(layer) = hovered {
+        response.on_hover_text(format!(
+            "{:.0} m: P {:.2}（珪藻 {:.2} / 鞭毛 {:.2}）・ D {:.2} ・ N {:.1} ・ Si {:.1} mmol/m³（海域 {} セル）",
+            layer.depth_m, layer.mean_p, layer.mean_p1, layer.mean_p2, layer.mean_d, layer.mean_n, layer.mean_si, layer.water_cells
+        ));
+    }
+    ui.horizontal_wrapped(|ui| {
+        swatch(ui, GREEN);
+        ui.label(egui::RichText::new(format!("P（max {:.1}）", max_p)).small().color(DIM));
+        swatch(ui, ORANGE);
+        ui.label(egui::RichText::new(format!("D（max {:.2}）", max_d)).small().color(DIM));
+        swatch(ui, BLUE);
+        ui.label(egui::RichText::new(format!("N（max {:.0}）", max_n)).small().color(DIM));
+    });
+    ui.label(egui::RichText::new("層別水平平均。表層の P ブルーム → 中層の D 沈降 → 深層の N 蓄積、という 3次元の物質循環の鉛直構造が見えます。緑破線=DCM・シアン破線=有光層・青帯=深度バンド。").small().color(DIM));
 }
 
 /// 鉛直プロファイル w(z) のチャート。各モデル層の水平平均（太線）と
@@ -1863,16 +1965,51 @@ fn section_section(ui: &mut egui::Ui, view: &mut ViewState) {
                         SectionColor::Vertical => "鉛直流 w",
                         SectionColor::Temperature => "水温",
                         SectionColor::Speed => "流速",
+                        SectionColor::Plankton => "プランクトン P",
+                        SectionColor::Detritus => "砕屑物 D",
+                        SectionColor::Nutrient => "栄養塩 N",
+                        SectionColor::Silicate => "ケイ酸 Si",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut view.section.color, SectionColor::Vertical, "鉛直流 w");
                         ui.selectable_value(&mut view.section.color, SectionColor::Temperature, "水温");
                         ui.selectable_value(&mut view.section.color, SectionColor::Speed, "流速");
+                        ui.separator();
+                        ui.label(egui::RichText::new("生物モデル（3次元・表示専用）").small().color(DIM));
+                        ui.selectable_value(&mut view.section.color, SectionColor::Plankton, "プランクトン P")
+                            .on_hover_text("植物プランクトン P の鉛直分布。亜表層極大（DCM）や表層ブルームの構造を見る。矢印は w（湧昇との対応）。");
+                        ui.selectable_value(&mut view.section.color, SectionColor::Detritus, "砕屑物 D")
+                            .on_hover_text("沈降する有機物 D の鉛直分布。表層生産 → 沈降 → 海底のループを見る。矢印は w。");
+                        ui.selectable_value(&mut view.section.color, SectionColor::Nutrient, "栄養塩 N")
+                            .on_hover_text("溶存栄養塩 N。深層蓄積と湧昇による表層への供給を見る。矢印は w。");
+                        ui.selectable_value(&mut view.section.color, SectionColor::Silicate, "ケイ酸 Si")
+                            .on_hover_text("溶存ケイ酸 Si。珪藻の殻形成・N より深い nutricline を見る。矢印は w。");
                     });
             });
+            // 生物スカラー背景のときは色スケール（基準濃度）を明示する。
+            match view.section.color {
+                SectionColor::Plankton => {
+                    let r = view.plankton_reference_mmol.max(0.01);
+                    gradient_strip(ui, 12.0, |t| plankton_color(t * r, r));
+                    ui.label(egui::RichText::new(format!("背景 P: 0–{:.1} mmol/m³ ・ 矢印は w（湧昇）", r)).small().color(DIM));
+                }
+                SectionColor::Detritus => {
+                    gradient_strip(ui, 12.0, |t| detritus_color(t * SECTION_DETRITUS_REFERENCE_MMOL, SECTION_DETRITUS_REFERENCE_MMOL));
+                    ui.label(egui::RichText::new(format!("背景 D: 0–{:.0} mmol/m³ ・ 矢印は w", SECTION_DETRITUS_REFERENCE_MMOL)).small().color(DIM));
+                }
+                SectionColor::Nutrient => {
+                    gradient_strip(ui, 12.0, |t| nutrient_color(t * SECTION_NUTRIENT_REFERENCE_MMOL, SECTION_NUTRIENT_REFERENCE_MMOL));
+                    ui.label(egui::RichText::new(format!("背景 N: 0–{:.0} mmol/m³ ・ 矢印は w", SECTION_NUTRIENT_REFERENCE_MMOL)).small().color(DIM));
+                }
+                SectionColor::Silicate => {
+                    gradient_strip(ui, 12.0, |t| silicate_color(t * SECTION_SILICATE_REFERENCE_MMOL, SECTION_SILICATE_REFERENCE_MMOL));
+                    ui.label(egui::RichText::new(format!("背景 Si: 0–{:.0} mmol/m³ ・ 矢印は w", SECTION_SILICATE_REFERENCE_MMOL)).small().color(DIM));
+                }
+                _ => {}
+            }
             ui.add(egui::Slider::new(&mut view.section.horizontal_samples, 8..=48).text("矢印密度"));
         });
-        ui.label(egui::RichText::new("断面内の流向ベクトルと背景ヒートマップを表示します。上向き矢印＝湧昇。枠の目盛りは 500 m 間隔。表示領域で切り出されます。").small().color(DIM));
+        ui.label(egui::RichText::new("断面内の流向ベクトルと背景ヒートマップを表示します。上向き矢印＝湧昇。枠の目盛りは 500 m 間隔。表示領域で切り出されます。生物背景（P/D/N/Si）は 3次元モデルの鉛直構造をそのまま映します。").small().color(DIM));
     });
 }
 

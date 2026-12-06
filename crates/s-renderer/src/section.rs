@@ -34,6 +34,24 @@ pub enum SectionColor {
     Temperature,
     /// 水平流速の大きさ。
     Speed,
+    /// 植物プランクトン P（NPZD+Si モデル・表示専用）。
+    /// 背景カーテンは `build_section_scalar_fill_vertices` で描き、
+    /// 矢印は鉛直流 w（湧昇との対応を見る）。
+    Plankton,
+    /// 砕屑物 D（沈降する有機物・モデル値）。
+    Detritus,
+    /// 溶存栄養塩 N（深層蓄積と湧昇供給・モデル値）。
+    Nutrient,
+    /// 溶存ケイ酸 Si（珪藻の殻形成・モデル値）。
+    Silicate,
+}
+
+impl SectionColor {
+    /// 生物モデルのスカラー背景か（P/D/N/Si）。
+    /// true のとき背景は `build_section_scalar_fill_vertices` で描く。
+    pub fn is_bio_scalar(self) -> bool {
+        matches!(self, Self::Plankton | Self::Detritus | Self::Nutrient | Self::Silicate)
+    }
 }
 
 /// 断面表示の設定。すべて表示専用。
@@ -298,6 +316,13 @@ pub fn build_section_vertices(
                     thermal_color((t - TEMP_MIN_C) / (TEMP_MAX_C - TEMP_MIN_C))
                 }
                 SectionColor::Speed => speed_color(u.hypot(v) as f32, options.speed_reference_mps),
+                // 生物スカラー背景（P/D/N/Si）のとき矢印は鉛直流 w で色分けし、
+                // 湧昇/下降と生物量の鉛直構造の対応を見る。背景カーテンは
+                // build_section_scalar_fill_vertices 側で描く。
+                SectionColor::Plankton | SectionColor::Detritus
+                | SectionColor::Nutrient | SectionColor::Silicate => {
+                    vertical_color(w as f32, options.vertical_reference_mps)
+                }
             };
 
             // 軸。
@@ -389,6 +414,13 @@ pub fn build_section_fill_vertices(
                     thermal_color((t - TEMP_MIN_C) / (TEMP_MAX_C - TEMP_MIN_C))
                 }
                 SectionColor::Speed => speed_color(u.hypot(v) as f32, options.speed_reference_mps),
+                // 生物スカラー背景のとき、この流速ベースの塗りは使わず
+                // build_section_scalar_fill_vertices を使う（render 側で分岐）。
+                // ここでは安全側で w カラーにフォールバックする。
+                SectionColor::Plankton | SectionColor::Detritus
+                | SectionColor::Nutrient | SectionColor::Silicate => {
+                    vertical_color(w as f32, options.vertical_reference_mps)
+                }
             };
             nodes[i * level_count + k] = Some((world, color));
         }
@@ -412,6 +444,103 @@ pub fn build_section_fill_vertices(
     }
 
     vertices
+}
+
+/// 生物モデルなどのスカラー場 [z][y][x] を断面背景カーテンとして描く。
+///
+/// 流速ではなくスカラー（プランクトン P・砕屑物 D・栄養塩 N・ケイ酸 Si）
+/// の面内分布を半透明の面で表示する。3次元の生物場の鉛直構造
+/// （亜表層極大・沈降・深層蓄積）を一目で把握するための表示専用オーバーレイ。
+/// `color_of` でスカラー値を色へ変換する（ランプと基準値は呼び出し側）。
+/// 四隅すべてが描画地形の水柱の中にあるセルだけを描く。
+pub fn build_section_scalar_fill_vertices(
+    scalar: &[f32],
+    coordinates: &s_field::Coordinates,
+    converter: &GeoConverter,
+    seafloor: Option<&Seafloor>,
+    vertical_scale: f32,
+    options: &SectionOptions,
+    color_of: impl Fn(f32) -> [f32; 3],
+) -> Vec<FlowVertex> {
+    let mut vertices = Vec::new();
+    let Some(frame) = section_frame(coordinates, options, 32) else {
+        return vertices;
+    };
+    if frame.levels.len() < 2 || scalar.is_empty() {
+        return vertices;
+    }
+    let n_h = (options.horizontal_samples * 2).clamp(8, 96);
+    let vscale = if vertical_scale.is_finite() && vertical_scale > 0.0 {
+        vertical_scale
+    } else {
+        5.0
+    };
+    let nx = coordinates.width();
+    let ny = coordinates.height();
+    let level_count = frame.levels.len();
+
+    let mut nodes: Vec<Option<([f32; 3], [f32; 3])>> = vec![None; n_h * level_count];
+    for i in 0..n_h {
+        let h = frame.h_min + (frame.h_max - frame.h_min) * i as f64 / (n_h - 1) as f64;
+        let (lon, lat) = match options.axis {
+            SectionAxis::Longitude => (frame.fixed, h),
+            SectionAxis::Latitude => (h, frame.fixed),
+        };
+        for (k, &depth) in frame.levels.iter().enumerate() {
+            if let Some(seafloor) = seafloor {
+                if !seafloor.is_water(lon, lat, depth) {
+                    continue;
+                }
+            }
+            let Some(value) = sample_scalar(scalar, coordinates, lon, lat, depth, nx, ny) else {
+                continue;
+            };
+            let mut world = converter.ocean_to_world(lon, lat, depth);
+            world[1] = -depth * vscale;
+            nodes[i * level_count + k] = Some((world, color_of(value)));
+        }
+    }
+
+    for i in 0..n_h - 1 {
+        for k in 0..level_count - 1 {
+            let (Some(a), Some(b), Some(c), Some(d)) = (
+                nodes[i * level_count + k],
+                nodes[(i + 1) * level_count + k],
+                nodes[i * level_count + k + 1],
+                nodes[(i + 1) * level_count + k + 1],
+            ) else {
+                continue;
+            };
+            for (position, color) in [a, b, c, b, d, c] {
+                vertices.push(FlowVertex { position, color });
+            }
+        }
+    }
+
+    vertices
+}
+
+/// 最近傍セルのスカラー値。場が不正・範囲外なら None。
+fn sample_scalar(
+    scalar: &[f32],
+    coordinates: &s_field::Coordinates,
+    lon: f64,
+    lat: f64,
+    depth: f32,
+    nx: usize,
+    ny: usize,
+) -> Option<f32> {
+    let ix = nearest_axis_index(coordinates.longitude(), lon);
+    let iy = nearest_axis_index(coordinates.latitude(), lat);
+    let iz = coordinates
+        .depth()
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (**a - depth).abs().total_cmp(&(**b - depth).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let idx = iz.saturating_mul(nx * ny).saturating_add(iy.saturating_mul(nx)).saturating_add(ix);
+    scalar.get(idx).copied().filter(|value| value.is_finite())
 }
 
 /// 最近傍セルの水温（°C）。スライスが無い/不正なら 10°C を返す。
@@ -602,6 +731,57 @@ mod tests {
             &velocity, &[], &converter(), Some(&deep_seafloor()), 5.0, 0.0, &options,
         );
         assert!(vertices.is_empty(), "single level cannot form a cell");
+    }
+
+    #[test]
+    fn scalar_fill_colors_by_bio_field_and_masks_land() {
+        let velocity = rising_field();
+        let coordinates = velocity.coordinates().unwrap().clone();
+        // nz=2, ny=2, nx=3 → 12 セル。表層を高濃度、深層を低に。
+        let plane = 6;
+        let mut scalar = vec![0.1_f32; 12];
+        for i in 0..plane {
+            scalar[i] = 0.9;
+        }
+        let options = SectionOptions {
+            axis: SectionAxis::Latitude,
+            position_deg: 34.5,
+            horizontal_samples: 8,
+            ..Default::default()
+        };
+        let ramp = |v: f32| crate::flow_display::plankton_color(v, 1.0);
+        let fill = build_section_scalar_fill_vertices(
+            &scalar, &coordinates, &converter(), Some(&deep_seafloor()), 5.0, &options, ramp,
+        );
+        // n_h=16 × 2層 → 15セル × 6頂点 = 90。
+        assert_eq!(fill.len(), 90);
+        // 表層節点は明るい緑、深層節点は暗い青緑（ランプの差）。
+        let surface_color = ramp(0.9);
+        let deep_color = ramp(0.1);
+        assert!(surface_color[1] > deep_color[1]);
+        let mut saw_surface = false;
+        let mut saw_deep = false;
+        for v in &fill {
+            if (v.position[1] - 0.0).abs() < 1.0e-3 {
+                assert_eq!(v.color, surface_color);
+                saw_surface = true;
+            }
+            if (v.position[1] - (-1000.0 * 5.0)).abs() < 1.0e-3 {
+                assert_eq!(v.color, deep_color);
+                saw_deep = true;
+            }
+        }
+        assert!(saw_surface && saw_deep, "curtain must span surface and deep");
+        // 陸ではカーテンなし。
+        let land = build_section_scalar_fill_vertices(
+            &scalar, &coordinates, &converter(), Some(&land_seafloor()), 5.0, &options, ramp,
+        );
+        assert!(land.is_empty());
+        // 空場はなし。
+        let empty = build_section_scalar_fill_vertices(
+            &[], &coordinates, &converter(), Some(&deep_seafloor()), 5.0, &options, ramp,
+        );
+        assert!(empty.is_empty());
     }
 
     #[test]

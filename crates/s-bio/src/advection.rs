@@ -41,9 +41,30 @@ pub fn advect(
     background: &[f64],
     dt: f64,
 ) -> Vec<f64> {
+    advect_with_burial(q, u, v, wdown, sink, grid, background, dt).0
+}
+
+/// 移流＋沈降埋没の追跡版。
+///
+/// 返り値の第2要素は**水柱ごとの沈降埋没量** [mmol/m²]（`grid.plane` 長・
+/// 陸水柱は 0）。海底から抜けた流束 `sink·q_bottom` を SSP-RK3 の
+/// 実効重み（1/6, 1/6, 2/3）で各サブステップ積分したもので、
+/// 移流が実際に失った量と（負値クランプの丸めを除き）厳密に一致する。
+/// 呼び出し側（`BioModel`）はこれを海底再鉱化のソースに使い、
+/// 沈降した有機物を底層の栄養塩へ戻す（3次元の栄養塩循環を閉じる）。
+pub fn advect_with_burial(
+    q: &[f64],
+    u: &[f64],
+    v: &[f64],
+    wdown: &[f64],
+    sink: f64,
+    grid: &BioGrid,
+    background: &[f64],
+    dt: f64,
+) -> (Vec<f64>, Vec<f64>) {
     let n = grid.len();
     if q.len() != n || dt <= 0.0 {
-        return q.to_vec();
+        return (q.to_vec(), vec![0.0; grid.plane]);
     }
     // CFL サブステップ数（移流 + 沈降）。
     let mut max_rate = 0.0_f64;
@@ -62,9 +83,13 @@ pub fn advect(
     let substeps = ((dt * max_rate / 0.4).ceil() as usize).clamp(1, 64);
     let sub_dt = dt / substeps as f64;
     let mut current = q.to_vec();
+    // 沈降埋没の追跡（水柱ごと・[mmol/m²]）。sink=0 なら常に 0。
+    let bottoms = grid.bottom_cells();
+    let mut burial = vec![0.0_f64; grid.plane];
     for _ in 0..substeps {
         // SSP-RK3: q1 = q + dt L(q); q2 = 3/4 q + 1/4(q1 + dt L(q1));
         //          qnew = 1/3 q + 2/3(q2 + dt L(q2))
+        // 実効更新 = q + dt·(1/6 L(q) + 1/6 L(q1) + 2/3 L(q2))。
         let l0 = rhs(&current, u, v, wdown, sink, grid, background);
         let q1: Vec<f64> = current.iter().zip(&l0).map(|(a, b)| a + sub_dt * b).collect();
         let l1 = rhs(&q1, u, v, wdown, sink, grid, background);
@@ -75,6 +100,15 @@ pub fn advect(
             .map(|((a, b), c)| 0.75 * a + 0.25 * (b + sub_dt * c))
             .collect();
         let l2 = rhs(&q2, u, v, wdown, sink, grid, background);
+        if sink > 0.0 {
+            // 海底から抜けた流束 sink·q_bottom を実効重みで積分する。
+            for (col, bottom) in bottoms.iter().enumerate() {
+                if let Some(&b) = bottom.as_ref() {
+                    burial[col] += sub_dt * sink
+                        * (current[b] / 6.0 + q1[b] / 6.0 + 2.0 / 3.0 * q2[b]);
+                }
+            }
+        }
         current = current
             .iter()
             .zip(&q2)
@@ -88,7 +122,7 @@ pub fn advect(
             }
         }
     }
-    current
+    (current, burial)
 }
 
 /// 流束発散 L(q) = -∇·F を計算する。
@@ -385,5 +419,45 @@ mod tests {
         let below: f64 = out[plane..].iter().sum();
         assert!(surface < 9.0, "surface P must decrease by sinking");
         assert!(below > 0.0, "P must appear below");
+    }
+
+    #[test]
+    fn burial_tracking_matches_the_mass_lost_at_the_seabed() {
+        // 浅い水柱（1層のみ・海底直上）。沈降で海底から抜けた量が
+        // burial に厳密に計上されることを確認する（海底還元の収支根拠）。
+        let grid = uniform_grid(3, 3, 1);
+        let n = grid.len();
+        let q = vec![2.0; n];
+        let zero = vec![0.0; n];
+        let bg = vec![0.0; grid.nz];
+        let sink = 5.0 / 86_400.0;
+        let dt = 86_400.0;
+        let (out, burial) = advect_with_burial(&q, &zero, &zero, &zero, sink, &grid, &bg, dt);
+        let dz = grid.dz_cell[0];
+        for col in 0..grid.plane {
+            let lost_per_area = (q[col] - out[col]) * dz;
+            assert!(
+                (burial[col] - lost_per_area).abs() < 1.0e-9,
+                "burial must equal the mass lost through the seabed: {} vs {lost_per_area}",
+                burial[col]
+            );
+            assert!(burial[col] > 0.0, "sinking must bury material");
+        }
+        // sink=0 なら埋没なし。
+        let (_, no_burial) = advect_with_burial(&q, &zero, &zero, &zero, 0.0, &grid, &bg, dt);
+        assert!(no_burial.iter().all(|&b| b == 0.0));
+    }
+
+    #[test]
+    fn burial_is_zero_for_land_columns() {
+        let mut grid = uniform_grid(4, 3, 2);
+        grid.set_land(1, 1);
+        let n = grid.len();
+        let q = vec![1.0; n];
+        let zero = vec![0.0; n];
+        let bg = vec![0.0; grid.nz];
+        let (_, burial) = advect_with_burial(&q, &zero, &zero, &zero, 5.0 / 86_400.0, &grid, &bg, 86_400.0);
+        assert_eq!(burial[1 * grid.nx + 1], 0.0, "land column buries nothing");
+        assert!(burial[0] > 0.0);
     }
 }

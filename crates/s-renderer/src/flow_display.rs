@@ -238,6 +238,72 @@ pub fn plankton_color(p_mmol: f32, reference_mmol: f32) -> [f32; 3] {
     STOPS[STOPS.len() - 1].1
 }
 
+/// 砕屑物（デトリタス D）濃度カラー（低い=暗褐 → 高い=琥珀）。
+///
+/// 沈降する有機物の鉛直構造を断面カーテンで見るための専用ランプ。
+/// プランクトン（緑）と区別できる暖色系。`reference_mmol` で正規化。
+pub fn detritus_color(d_mmol: f32, reference_mmol: f32) -> [f32; 3] {
+    let t = (d_mmol / reference_mmol.max(1.0e-6)).clamp(0.0, 1.0);
+    const STOPS: [(f32, [f32; 3]); 3] = [
+        (0.00, [0.10, 0.07, 0.05]),
+        (0.50, [0.45, 0.28, 0.10]),
+        (1.00, [0.95, 0.70, 0.25]),
+    ];
+    for pair in STOPS.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t <= t1 {
+            let span = (t1 - t0).max(1.0e-9);
+            return lerp3(c0, c1, (t - t0) / span);
+        }
+    }
+    STOPS[STOPS.len() - 1].1
+}
+
+/// 溶存栄養塩 N 濃度カラー（低い=暗紺 → 高い=シアン→白）。
+///
+/// 深層に蓄積した栄養塩と、湧昇で表層へ上がる供給を断面で見るため。
+/// `reference_mmol` で正規化（深層 ~30 mmol/m³ が目安）。
+pub fn nutrient_color(n_mmol: f32, reference_mmol: f32) -> [f32; 3] {
+    let t = (n_mmol / reference_mmol.max(1.0e-6)).clamp(0.0, 1.0);
+    const STOPS: [(f32, [f32; 3]); 3] = [
+        (0.00, [0.03, 0.06, 0.16]),
+        (0.55, [0.05, 0.45, 0.75]),
+        (1.00, [0.75, 0.95, 1.00]),
+    ];
+    for pair in STOPS.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t <= t1 {
+            let span = (t1 - t0).max(1.0e-9);
+            return lerp3(c0, c1, (t - t0) / span);
+        }
+    }
+    STOPS[STOPS.len() - 1].1
+}
+
+/// 溶存ケイ酸 Si 濃度カラー（低い=暗紫 → 高い=ティール→白）。
+///
+/// 珪藻の殻形成に使うケイ酸の鉛直分布（N より深い nutricline）を見るため。
+/// `reference_mmol` で正規化（深層 ~90 mmol/m³ が目安）。
+pub fn silicate_color(si_mmol: f32, reference_mmol: f32) -> [f32; 3] {
+    let t = (si_mmol / reference_mmol.max(1.0e-6)).clamp(0.0, 1.0);
+    const STOPS: [(f32, [f32; 3]); 3] = [
+        (0.00, [0.08, 0.04, 0.14]),
+        (0.55, [0.10, 0.50, 0.55]),
+        (1.00, [0.80, 0.98, 0.95]),
+    ];
+    for pair in STOPS.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t <= t1 {
+            let span = (t1 - t0).max(1.0e-9);
+            return lerp3(c0, c1, (t - t0) / span);
+        }
+    }
+    STOPS[STOPS.len() - 1].1
+}
+
 /// 塩分カラー（淡水=青 → 混合=白 → 海水=赤）。
 ///
 /// `min_psu`..`max_psu` の範囲で色を割り当てる。外洋の塩分（約34 PSU）と
@@ -422,5 +488,27 @@ mod tests {
         assert!(!options.passes_plankton(f32::NAN));
         let off = FlowDisplayOptions::default();
         assert!(off.passes_plankton(0.0), "gate 0 disables extraction");
+    }
+
+    #[test]
+    fn detritus_nutrient_silicate_ramps_run_dark_to_bright() {
+        // 砕屑物: 暗褐 → 琥珀（暖色・プランクトン緑と区別）。
+        let d_low = detritus_color(0.0, 1.0);
+        let d_high = detritus_color(1.0, 1.0);
+        assert!(d_high[0] > d_low[0] && d_high[1] > d_low[1]);
+        assert_eq!(detritus_color(9.0, 1.0), d_high, "clamped at reference");
+        // 栄養塩: 暗紺 → シアン→白（青み増加）。
+        let n_low = nutrient_color(0.0, 30.0);
+        let n_high = nutrient_color(30.0, 30.0);
+        assert!(n_high[2] > n_low[2] && n_high[1] > n_low[1]);
+        // ケイ酸: 暗紫 → ティール→白。
+        let si_low = silicate_color(0.0, 90.0);
+        let si_high = silicate_color(90.0, 90.0);
+        assert!(si_high[1] > si_low[1] && si_high[2] > si_low[2]);
+        // 中間値は単調（明度が増える）。
+        let lum = |c: [f32; 3]| c[0] + c[1] + c[2];
+        assert!(lum(detritus_color(0.5, 1.0)) > lum(d_low));
+        assert!(lum(nutrient_color(15.0, 30.0)) > lum(n_low));
+        assert!(lum(silicate_color(45.0, 90.0)) > lum(si_low));
     }
 }

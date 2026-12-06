@@ -30,7 +30,17 @@
 //!   N 循環と Si 循環が**独立に機械精度で保存**。
 //! - 移流: **保存型有限体積 + MC リミタ + SSP-RK3**（開境界・陸海マスク・
 //!   沈降埋没）。群ごとの沈降速度（珪藻 1 / 鞭毛藻 0.2 / 砕屑物 5 m/日）。
+//! - **海底再鉱化（3次元の栄養塩循環）**: 沈降で海底に届いた有機物
+//!   （P1/P2/D）と珪酸殻（P1si/BSi）を堆積物フラッフ層にため、
+//!   温度依存の一次反応で底層セルの N・Si へ戻す。一部だけが
+//!   恒久埋没（深部堆積物）。浅い駿河湾でも「表層生産 → 沈降 →
+//!   海底再生 → 湧昇で再供給」のループが閉じる（`BioParams::benthic_return`）。
 //! - 時間分裂: **Strang splitting**（反応 dt/2 → 移流 dt → 反応 dt/2）。
+//!
+//! ## 3次元診断
+//! - `layer_profile`: 層ごとの水平平均 P/P1/P2/Z/D/N/Si（鉛直プロファイル）。
+//! - `BioStats::dcm_depth_m`: 亜表層クロロフィル極大（SCM）の深さ。
+//! - `BioStats::euphotic_depth_m`: 有光層深度（海面 PAR の 1%・中央水柱）。
 //!
 //! 生物の時間スケールは日オーダーなので、表示側で「時間加速」を掛けて
 //! 観察する（`step` に渡す `dt_bio` が生物秒）。
@@ -132,6 +142,22 @@ impl BioGrid {
             self.water[z * self.plane + y * self.nx + x] = false;
         }
     }
+
+    /// 水柱ごとの最深海海域セル index（陸水柱は None）。
+    /// 海底再鉱化（沈降埋没の底層への還元）で使う。
+    pub fn bottom_cells(&self) -> Vec<Option<usize>> {
+        let mut out = vec![None; self.plane];
+        for col in 0..self.plane {
+            for z in (0..self.nz).rev() {
+                let i = z * self.plane + col;
+                if self.water[i] {
+                    out[col] = Some(i);
+                    break;
+                }
+            }
+        }
+        out
+    }
 }
 
 fn mean_step(axis: &[f64]) -> f64 {
@@ -168,6 +194,16 @@ pub struct BioParams {
     pub cloud_fraction: f64,
     /// 光順応の時定数 [日]（経験光 EMA → 実効 I_opt）。
     pub acclimation_tau_days: f64,
+    /// 海底再鉱化率 [/日]（堆積物フラッフ層の有機 N が底層へ戻る速率・温度依存）。
+    /// 堆積物表層の微生物分解は水柱より速い（仮定）。
+    pub benthic_remin_per_day: f64,
+    /// 海底の蛋白石溶解率 [/日]（堆積物 Si が底層へ戻る速率・温度依存）。
+    pub benthic_diss_per_day: f64,
+    /// 堆積物の恒久埋没率 [/日]（フラッフ層から深部堆積物へ抜ける速率）。
+    pub benthic_bury_per_day: f64,
+    /// 海底再鉱化（沈降埋没の底層への N・Si 還元）を有効にする。
+    /// false で還元なし（堆積物は埋没のみ・比較/テスト用）。
+    pub benthic_return: bool,
     /// 淡水プルームの濁度減衰を有効にする。
     pub plume_turbidity: bool,
     /// PAR の日周期（地方時）を有効にする。false なら日平均 PAR。
@@ -191,12 +227,38 @@ impl Default for BioParams {
             turbidity_ref_psu: 34.5,
             cloud_fraction: 0.3,
             acclimation_tau_days: 2.0,
+            benthic_remin_per_day: 0.3,
+            benthic_diss_per_day: 0.08,
+            benthic_bury_per_day: 0.02,
+            benthic_return: true,
             plume_turbidity: true,
             diurnal_light: true,
             photoacclimation: true,
             bloom_threshold: 0.5,
         }
     }
+}
+
+/// 層ごとの水平平均（鉛直プロファイル診断用・表示専用）。
+///
+/// 3次元の NPZD+Si 場を「どの深さに何がどれだけあるか」の
+/// プロファイルに畳んだもの。プランクトン極大（DCM）・砕屑物の
+/// 沈降・深層栄養塩の蓄積をパネルのチャートで見るために使う。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BioLayerStat {
+    pub depth_m: f32,
+    /// 植物プランクトン P1+P2 [mmol N/m³]。
+    pub mean_p: f32,
+    pub mean_p1: f32,
+    pub mean_p2: f32,
+    pub mean_z: f32,
+    /// 砕屑物 D [mmol N/m³]。
+    pub mean_d: f32,
+    /// 溶存栄養塩 N [mmol N/m³]。
+    pub mean_n: f32,
+    /// 溶存ケイ酸 Si [mmol Si/m³]。
+    pub mean_si: f32,
+    pub water_cells: usize,
 }
 
 /// パネル表示用の統計。
@@ -230,6 +292,19 @@ pub struct BioStats {
     pub surface_par_w_m2: f32,
     /// 格子中央で太陽が上っているか（PAR 日周期の診断）。
     pub is_daytime: bool,
+    /// 亜表層クロロフィル極大（DCM）の深さ [m]。
+    /// 層平均 P が最大の層の深さ。0 = 表層が最大。
+    pub dcm_depth_m: f32,
+    /// 有光層深度 [m]（中央水柱で PAR が海面の 1% になる深さ・夜は 0）。
+    pub euphotic_depth_m: f32,
+    /// 恒久堆積物埋没 N の累計 [kmol]（海底再鉱化で戻らなかった分）。
+    pub buried_n_kmol: f32,
+    /// 恒久堆積物埋没 Si の累計 [kmol]。
+    pub buried_si_kmol: f32,
+    /// 堆積物フラッフ層の有機 N 現存量 [kmol]（再鉱化待ち）。
+    pub sediment_n_kmol: f32,
+    /// 堆積物フラッフ層の生物源 Si 現存量 [kmol]。
+    pub sediment_si_kmol: f32,
 }
 
 /// 観測アンカーの結果レポート（パネル表示用）。
@@ -388,6 +463,16 @@ pub struct BioModel {
     light_ema: Vec<f64>,
     /// 観測アンカー済みか。
     anchored: bool,
+    /// 恒久堆積物埋没 N の累計 [kmol]（海底再鉱化で戻らなかった分）。
+    buried_n_kmol: f64,
+    /// 恒久堆積物埋没 Si の累計 [kmol]。
+    buried_si_kmol: f64,
+    /// 堆積物フラッフ層の有機 N [mmol/m²]（水柱ごと・沈降堆積 → 再鉱化）。
+    sed_n: Vec<f64>,
+    /// 堆積物フラッフ層の生物源 Si [mmol/m²]。
+    sed_si: Vec<f64>,
+    /// 有光層深度 [m]（直近の反応半ステップで中央水柱から計算）。
+    euphotic_depth_m: f64,
 }
 
 impl BioModel {
@@ -422,6 +507,7 @@ impl BioModel {
         let bsi_init = 0.03;
         let ratio = params.reaction.si_n_ratio;
         let len = grid.len();
+        let plane = grid.plane;
         let mut n = vec![0.0; len];
         let mut p1 = vec![0.0; len];
         let mut p2 = vec![0.0; len];
@@ -453,6 +539,8 @@ impl BioModel {
             n_profile, si_profile, p1_init, p2_init, z_init, d_init, bsi_init,
             bio_time: 0.0, start_epoch: DEFAULT_START_EPOCH,
             p1_initial, p2_initial, p1_profile, p2_profile, light_ema, anchored: false,
+            buried_n_kmol: 0.0, buried_si_kmol: 0.0, euphotic_depth_m: 0.0,
+            sed_n: vec![0.0; plane], sed_si: vec![0.0; plane],
         }
     }
 
@@ -614,6 +702,21 @@ impl BioModel {
         self.p1.iter().zip(&self.p2).map(|(&a, &b)| (a + b) as f32).collect()
     }
 
+    /// 砕屑物 D 場 [mmol N/m³]（f32・断面カーテンなどの表示用）。
+    pub fn d_f32(&self) -> Vec<f32> {
+        self.d.iter().map(|&v| v as f32).collect()
+    }
+
+    /// 溶存栄養塩 N 場 [mmol N/m³]（f32・表示用）。
+    pub fn n_f32(&self) -> Vec<f32> {
+        self.n.iter().map(|&v| v as f32).collect()
+    }
+
+    /// 溶存ケイ酸 Si 場 [mmol Si/m³]（f32・表示用）。
+    pub fn si_f32(&self) -> Vec<f32> {
+        self.si.iter().map(|&v| v as f32).collect()
+    }
+
     /// 珪藻場 [mmol N/m³]。
     pub fn p1(&self) -> &[f64] {
         &self.p1
@@ -662,6 +765,11 @@ impl BioModel {
             self.light_ema[k] = f64::NAN;
         }
         self.bio_time = 0.0;
+        self.buried_n_kmol = 0.0;
+        self.buried_si_kmol = 0.0;
+        self.euphotic_depth_m = 0.0;
+        for v in &mut self.sed_n { *v = 0.0; }
+        for v in &mut self.sed_si { *v = 0.0; }
     }
 
     /// 河口マッピング: 指定座標に最も近い海域水柱を探し、水平 spread と
@@ -812,15 +920,79 @@ impl BioModel {
         let bg_d = vec![self.d_init; self.grid.nz];
         let bg_bsi = vec![self.bsi_init; self.grid.nz];
         self.n = advection::advect(&self.n, u, v, &wdown, 0.0, &self.grid, &bg_n, dt_bio);
-        self.p1 = advection::advect(&self.p1, u, v, &wdown, sink_p1, &self.grid, &bg_p1, dt_bio);
-        self.p2 = advection::advect(&self.p2, u, v, &wdown, sink_p2, &self.grid, &bg_p2, dt_bio);
+        // 沈降する成分は海底から抜けた流束（埋没）を追跡する。
+        let (p1_new, bury_p1) = advection::advect_with_burial(&self.p1, u, v, &wdown, sink_p1, &self.grid, &bg_p1, dt_bio);
+        let (p2_new, bury_p2) = advection::advect_with_burial(&self.p2, u, v, &wdown, sink_p2, &self.grid, &bg_p2, dt_bio);
+        self.p1 = p1_new;
+        self.p2 = p2_new;
         self.z = advection::advect(&self.z, u, v, &wdown, 0.0, &self.grid, &bg_z, dt_bio);
-        self.d = advection::advect(&self.d, u, v, &wdown, sink_d, &self.grid, &bg_d, dt_bio);
+        let (d_new, bury_d) = advection::advect_with_burial(&self.d, u, v, &wdown, sink_d, &self.grid, &bg_d, dt_bio);
+        self.d = d_new;
         self.si = advection::advect(&self.si, u, v, &wdown, 0.0, &self.grid, &bg_si, dt_bio);
-        self.p1si = advection::advect(&self.p1si, u, v, &wdown, sink_p1, &self.grid, &bg_p1si, dt_bio);
-        self.bsi = advection::advect(&self.bsi, u, v, &wdown, sink_d, &self.grid, &bg_bsi, dt_bio);
+        let (p1si_new, bury_p1si) = advection::advect_with_burial(&self.p1si, u, v, &wdown, sink_p1, &self.grid, &bg_p1si, dt_bio);
+        let (bsi_new, bury_bsi) = advection::advect_with_burial(&self.bsi, u, v, &wdown, sink_d, &self.grid, &bg_bsi, dt_bio);
+        self.p1si = p1si_new;
+        self.bsi = bsi_new;
+        // 海底再鉱化: 沈降で海底に届いた有機物（P1/P2/D）と珪酸殻
+        // （P1si/BSi）の埋没流束のうち、温度依存の割合を底層セルの
+        // N・Si へ戻す。残りだけが恒久埋没（堆積物）。これにより
+        // 浅い湾でも「表層生産 → 沈降 → 海底再生 → 湧昇で再供給」の
+        // 3次元ループが閉じる。benthic_return=false で従来どおり全量損失。
+        self.benthic_return(dt_bio, temp_c, &bury_p1, &bury_p2, &bury_d, &bury_p1si, &bury_bsi);
         self.react(dt_bio * 0.5, temp_c, salinity_psu);
         self.bio_time += dt_bio;
+    }
+
+    /// 沈降埋没流束の海底再鉱化（堆積物フラッフ層経由の底層への N・Si 還元）。
+    ///
+    /// 沈降で海底に届いた有機物（P1/P2/D）と珪酸殻（P1si/BSi）は
+    /// まず水柱ごとの堆積物フラッフ層 [mmol/m²] に堆積する。そこから
+    /// 温度依存の一次反応で底層セルの N・Si へ戻り（再鉱化/溶解）、
+    /// 一部は恒久埋没として深部堆積物へ抜ける。これにより浅い湾でも
+    /// 「表層生産 → 沈降 → 海底再生 → 湧昇で再供給」の3次元ループが閉じる。
+    fn benthic_return(
+        &mut self,
+        dt_bio: f64,
+        temp_c: &[f32],
+        bury_p1: &[f64],
+        bury_p2: &[f64],
+        bury_d: &[f64],
+        bury_p1si: &[f64],
+        bury_bsi: &[f64],
+    ) {
+        let bottoms = self.grid.bottom_cells();
+        let area = self.grid.dx_m * self.grid.dy_m;
+        let rp = &self.params.reaction;
+        let days = dt_bio / 86_400.0;
+        let f_bury = 1.0 - (-self.params.benthic_bury_per_day.max(0.0) * days).exp();
+        for (col, bottom) in bottoms.iter().enumerate() {
+            let Some(&b) = bottom.as_ref() else { continue };
+            // 堆積物フラッフ層への堆積。
+            self.sed_n[col] += bury_p1[col] + bury_p2[col] + bury_d[col];
+            self.sed_si[col] += bury_p1si[col] + bury_bsi[col];
+            let dz = self.grid.dz_cell[b / self.grid.plane].max(1.0e-6);
+            // 再鉱化/溶解（底層の水温で Q10）。
+            if self.params.benthic_return {
+                let temp = temp_c.get(b).copied()
+                    .filter(|v| v.is_finite()).unwrap_or(15.0) as f64;
+                let tf = rp.temp_factor(temp);
+                let f_n = 1.0 - (-self.params.benthic_remin_per_day.max(0.0) * tf * days).exp();
+                let f_si = 1.0 - (-self.params.benthic_diss_per_day.max(0.0) * tf * days).exp();
+                let remin = self.sed_n[col] * f_n;
+                let diss = self.sed_si[col] * f_si;
+                self.sed_n[col] -= remin;
+                self.sed_si[col] -= diss;
+                self.n[b] += remin / dz;
+                self.si[b] += diss / dz;
+            }
+            // 恒久埋没（フラッフ層 → 深部堆積物・戻らない）。
+            let bn = self.sed_n[col] * f_bury;
+            let bs = self.sed_si[col] * f_bury;
+            self.sed_n[col] -= bn;
+            self.sed_si[col] -= bs;
+            self.buried_n_kmol += bn * area / 1.0e6;
+            self.buried_si_kmol += bs * area / 1.0e6;
+        }
     }
 
     /// 反応半ステップ。太陽幾何（季節・地方時）→ 海面 PAR →
@@ -841,6 +1013,9 @@ impl BioModel {
         let blend = 1.0 - (-dt / tau_accl).exp();
         let (day_of_year, utc_hour) = calendar_from_epoch(self.start_epoch + self.bio_time);
         let rp = &self.params.reaction;
+        // 有光層深度の診断（中央水柱・PAR が海面の 1% になる深さ）。
+        let (cx, cy) = (nx / 2, ny / 2);
+        let mut euphotic = 0.0_f64;
         for y in 0..ny {
             let lat = self.grid.latitude.get(y).copied().unwrap_or(34.0);
             for x in 0..nx {
@@ -876,6 +1051,9 @@ impl BioModel {
                         (-tau_top).exp()
                     };
                     let par = par0 * atten;
+                    if x == cx && y == cy && par0 > 1.0e-9 && par >= 0.01 * par0 {
+                        euphotic = self.grid.depth[z] as f64 + 0.5 * dz;
+                    }
                     // 光順応: 経験光の EMA に実効 I_opt を追従させる。
                     let ema = &mut self.light_ema[i];
                     if !ema.is_finite() {
@@ -909,6 +1087,48 @@ impl BioModel {
                 }
             }
         }
+        self.euphotic_depth_m = euphotic;
+    }
+
+    /// 層ごとの水平平均プロファイル（P/P1/P2/Z/D/N/Si）。
+    ///
+    /// 3次元のモデル場を鉛直プロファイルに畳んだ表示専用診断。
+    /// 亜表層クロロフィル極大（DCM）・砕屑物の沈降・深層栄養塩の
+    /// 蓄積をパネルのチャートで観察するために使う。
+    pub fn layer_profile(&self) -> Vec<BioLayerStat> {
+        let (nz, plane) = (self.grid.nz, self.grid.plane);
+        let mut out = Vec::with_capacity(nz);
+        for z in 0..nz {
+            let base = z * plane;
+            let mut sums = [0.0_f64; 7];
+            let mut count = 0_usize;
+            for i in base..base + plane {
+                if !self.grid.water[i] {
+                    continue;
+                }
+                sums[0] += self.p1[i] + self.p2[i];
+                sums[1] += self.p1[i];
+                sums[2] += self.p2[i];
+                sums[3] += self.z[i];
+                sums[4] += self.d[i];
+                sums[5] += self.n[i];
+                sums[6] += self.si[i];
+                count += 1;
+            }
+            let mean = |s: f64| if count > 0 { (s / count as f64) as f32 } else { 0.0 };
+            out.push(BioLayerStat {
+                depth_m: self.grid.depth.get(z).copied().unwrap_or(0.0),
+                mean_p: mean(sums[0]),
+                mean_p1: mean(sums[1]),
+                mean_p2: mean(sums[2]),
+                mean_z: mean(sums[3]),
+                mean_d: mean(sums[4]),
+                mean_n: mean(sums[5]),
+                mean_si: mean(sums[6]),
+                water_cells: count,
+            });
+        }
+        out
     }
 
     /// 表層（各水柱の最浅海域層）の統計と総在庫。
@@ -975,6 +1195,13 @@ impl BioModel {
         } else {
             daily_mean_par_w_m2(lat_c, day_of_year) * sky
         };
+        // 亜表層クロロフィル極大（DCM）: 層平均 P が最大の層の深さ。
+        let profile = self.layer_profile();
+        let dcm_depth_m = profile.iter()
+            .filter(|layer| layer.water_cells > 0)
+            .max_by(|a, b| a.mean_p.total_cmp(&b.mean_p))
+            .map(|layer| layer.depth_m)
+            .unwrap_or(0.0);
         BioStats {
             surface_mean_p: if count > 0 { (sum / count as f64) as f32 } else { 0.0 },
             surface_max_p: max_p as f32,
@@ -990,6 +1217,12 @@ impl BioModel {
             bio_epoch,
             surface_par_w_m2: par_now as f32,
             is_daytime: sun_up > 1.0,
+            dcm_depth_m,
+            euphotic_depth_m: self.euphotic_depth_m as f32,
+            buried_n_kmol: self.buried_n_kmol as f32,
+            buried_si_kmol: self.buried_si_kmol as f32,
+            sediment_n_kmol: (self.sed_n.iter().sum::<f64>() * area / 1.0e6) as f32,
+            sediment_si_kmol: (self.sed_si.iter().sum::<f64>() * area / 1.0e6) as f32,
         }
     }
 }
@@ -1309,6 +1542,104 @@ mod tests {
             "N inventory must be volume-weighted: {} vs {expected}",
             stats.total_n
         );
+    }
+
+    // ---- 3次元の栄養塩循環（海底再鉱化）と鉛直診断 ----
+
+    #[test]
+    fn benthic_return_closes_the_shallow_bay_nutrient_loop() {
+        // 浅い水柱（海底 -80 m・層0 のみ海域）。沈降した有機物が海底で
+        // 再鉱化され、底層 N へ戻ることを確認する（3次元ループの閉合）。
+        let lon: Vec<f64> = (0..3).map(|i| 138.0 + i as f64 * 0.1).collect();
+        let lat: Vec<f64> = (0..3).map(|i| 34.0 + i as f64 * 0.1).collect();
+        let g = BioGrid::new(lon, lat, vec![0.0, 100.0], vec![-80.0; 9]);
+        let len = g.len();
+        let zero = vec![0.0; len];
+        let mut with_return = BioModel::new(g.clone(), BioParams::default());
+        let mut without = BioModel::new(g, BioParams::default());
+        without.params.benthic_return = false;
+        // 砕屑物 D のみを表層に置き、沈降 → 海底再鉱化 → N 蓄積を見る。
+        // （植物を置くと戻った N が即座に摂取されるため、N 濃度ではなく
+        // 総保有量でしか差が出ない。ここでは D の沈降ループを分離する。）
+        for model in [&mut with_return, &mut without] {
+            for k in 0..len {
+                if model.grid.water[k] {
+                    model.p1[k] = 0.0;
+                    model.p2[k] = 0.0;
+                    model.z[k] = 0.0;
+                    model.d[k] = 1.0;
+                }
+            }
+        }
+        for _ in 0..720 {
+            with_return.step(3600.0, &zero, &zero, &zero);
+            without.step(3600.0, &zero, &zero, &zero);
+        }
+        let bottom = with_return.grid.bottom_cells()[0].unwrap();
+        let n_with = with_return.n[bottom];
+        let n_without = without.n[bottom];
+        assert!(
+            n_with > n_without + 0.3,
+            "benthic remineralization must raise bottom N: {n_with} vs {n_without}"
+        );
+        let total = |m: &BioModel| -> f64 {
+            [&m.n, &m.p1, &m.p2, &m.z, &m.d].iter().map(|f| f.iter().sum::<f64>()).sum()
+        };
+        assert!(
+            total(&with_return) > total(&without),
+            "returning buried N must retain more nutrient in the system"
+        );
+        let stats_with = with_return.stats();
+        let stats_without = without.stats();
+        assert!(stats_with.buried_n_kmol > 0.0, "a fraction is still permanently buried");
+        assert!(
+            stats_with.buried_n_kmol < stats_without.buried_n_kmol,
+            "return must reduce permanent burial"
+        );
+    }
+
+    #[test]
+    fn layer_profile_reports_vertical_structure() {
+        let mut model = BioModel::new(grid(2, 2, 4), BioParams::default());
+        let plane = model.grid.plane;
+        // 表層に P を集中させ、深層は少なくする。
+        for k in 0..model.grid.len() {
+            if model.grid.water[k] {
+                let layer = k / plane;
+                model.p1[k] = if layer == 0 { 2.0 } else { 0.05 };
+                model.p2[k] = if layer == 0 { 1.0 } else { 0.02 };
+            }
+        }
+        let profile = model.layer_profile();
+        assert_eq!(profile.len(), 4);
+        assert!(profile[0].mean_p > profile[3].mean_p, "surface P must exceed deep P");
+        assert!((profile[0].mean_p - 3.0).abs() < 1.0e-6);
+        assert!(profile[3].mean_n > profile[0].mean_n, "nutricline: deep N richer");
+        assert!(profile[0].water_cells > 0);
+        // DCM は表層が最大のとき 0 m。
+        let stats = model.stats();
+        assert_eq!(stats.dcm_depth_m, 0.0);
+    }
+
+    #[test]
+    fn euphotic_depth_is_diagnosed_from_light_attenuation() {
+        let mut model = BioModel::new(grid(2, 2, 4), BioParams::default());
+        model.set_start_epoch(DEFAULT_START_EPOCH); // 夏の正午
+        let zero = vec![0.0; model.grid.len()];
+        model.step(1800.0, &zero, &zero, &zero);
+        let stats = model.stats();
+        assert!(
+            stats.euphotic_depth_m > 0.0 && stats.euphotic_depth_m < 400.0,
+            "daytime euphotic depth must be finite and shallow: {}",
+            stats.euphotic_depth_m
+        );
+        // 夜（12時間後）は有光層なし。細かく刻んで生物時計を進める
+        // （反応はステップ開始時刻の太陽幾何を使うため）。
+        for _ in 0..24 {
+            model.step(1800.0, &zero, &zero, &zero);
+        }
+        let night = model.stats();
+        assert_eq!(night.euphotic_depth_m, 0.0, "night has no euphotic zone");
     }
 
     #[test]

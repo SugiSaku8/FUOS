@@ -50,7 +50,7 @@ impl ViewMode {
             Self::Upwelling => "鉛直流 w で色分けします（暖色=上昇 / 寒色=下降）。深海から上がる湧昇の観察用。",
             Self::Speed => "水平流速の大きさで色分けします（青=遅い → 赤=速い）。",
             Self::Origin => "粒子の起源深度で色分けします（黄=浅い起源 / 紫=深い起源）。深い起源の水が浅い層に見えれば湧昇の証拠です。",
-            Self::Plankton => "植物プランクトン濃度で色分けします（暗青緑=少ない → 黄緑=ブルーム）。衛星クロロフィル観測があれば初期場は観測アンカー（以深は仮定プロファイル）。時間発展は NPZD+Si モデル（実水温・実塩分・太陽光・河川栄養塩に駆動）です。",
+            Self::Plankton => "植物プランクトン濃度で色分けします（暗青緑=少ない → 黄緑=ブルーム）。粒子は自身の深さの濃度で色付き、表層だけではありません。ボリューム表示・鉛直断面（P/D/N/Si）・鉛直プロファイルで 3次元構造を観察できます。初期場は衛星観測アンカー（以深は仮定）、時間発展は NPZD+Si モデル（実水温・実塩分・太陽光・河川栄養塩・海底再鉱化に駆動）です。",
             Self::Salinity => "塩分濃度で色分けします（青=淡水 / 赤=高塩分）。河川流入による淡水プルームの拡散を観察します。",
         }
     }
@@ -160,6 +160,13 @@ impl Playback {
 
 /// 再生速度の選択肢（実時間1秒あたりに進めるシミュレーション秒）。
 pub const REPLAY_SPEEDS: [f32; 6] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
+
+/// 鉛直断面の生物スカラー背景の基準濃度 [mmol/m³]（表示用固定スケール）。
+/// 砕屑物 D は表層ブルーム由来で ~0–2、栄養塩 N は深層 ~30、
+/// ケイ酸 Si は深層 ~90 が目安（s-bio の初期プロファイルに対応）。
+pub const SECTION_DETRITUS_REFERENCE_MMOL: f32 = 2.0;
+pub const SECTION_NUTRIENT_REFERENCE_MMOL: f32 = 30.0;
+pub const SECTION_SILICATE_REFERENCE_MMOL: f32 = 90.0;
 
 /// ▶ 再生中の粒子（トレーサー）の見た目速度倍率。
 ///
@@ -342,9 +349,13 @@ pub struct ViewState {
     pub bio_grazing_per_day: f32,
     /// 植物プランクトン沈降速度 [m/day]。
     pub bio_sink_m_per_day: f32,
-    /// 表層 P の水平ヒートマップを 3D 表示するか。
+    /// P ヒートマップを 3D 表示するか。
     pub show_plankton_map: bool,
-    /// ヒートマップの深さ [m]（最近傍モデル層を選ぶ）。
+    /// ヒートマップをボリューム（深度バンド内の全層カーテン）で描くか。
+    /// false なら単一層（plankton_map_depth_m）。true なら亜表層・中層の
+    /// ブルームも実際の深さに描く（低濃度セルは透明）。
+    pub plankton_map_volume: bool,
+    /// ヒートマップの深さ [m]（最近傍モデル層を選ぶ・単一層モード）。
     pub plankton_map_depth_m: f32,
     /// プランクトンカラーの基準濃度 [mmol/m³]。
     pub plankton_reference_mmol: f32,
@@ -369,6 +380,9 @@ pub struct ViewState {
     pub bio_photoacclimation: bool,
     /// 河川栄養塩（N・Si）の河口施肥を有効にする。
     pub bio_river_nutrients: bool,
+    /// 海底再鉱化（沈降した有機物・珪酸殻を底層の N・Si へ戻す）を有効にする。
+    /// 3次元の栄養塩循環を閉じる（オフで従来どおり埋没は損失）。
+    pub bio_benthic_return: bool,
 }
 
 impl ViewState {
@@ -422,6 +436,7 @@ impl ViewState {
             bio_grazing_per_day: 0.9,
             bio_sink_m_per_day: 1.0,
             show_plankton_map: false,
+            plankton_map_volume: false,
             plankton_map_depth_m: 0.0,
             plankton_reference_mmol: 1.0,
             plankton_gate_mmol: 0.0,
@@ -434,6 +449,7 @@ impl ViewState {
             bio_diurnal_light: true,
             bio_photoacclimation: true,
             bio_river_nutrients: true,
+            bio_benthic_return: true,
         }
     }
 
@@ -628,21 +644,27 @@ impl ViewState {
         self.panel_tab = PanelTab::Analysis;
     }
 
-    /// プランクトン観察のワンクリックプリセット（すべて表示のみ）。
+    /// プランクトン観察のワンクリックプリセット（すべて表示のみ・3次元）。
     ///
-    /// プランクトンモード＋表層 P ヒートマップ＋NPZ 起動＋時間加速を
-    /// 一度に設定し、表層バンド（0–200 m）へ切り替える。データソースは
-    /// 観測初期化 NPZ（観測ファイルが無ければ描画側が純 NPZ へフォール
-    /// バック）。湧昇→栄養塩供給→ブルーム→表層流による輸送の対応を観察する。
+    /// プランクトンモード＋P ボリューム表示（全層カーテン）＋鉛直断面
+    /// （P 背景・w 矢印）＋NPZ 起動＋時間加速を一度に設定し、全層バンドへ
+    /// 切り替える。表層だけでなく亜表層・中層のブルーム、砕屑物の沈降、
+    /// 深層栄養塩の蓄積を立体的に観察する。データソースは観測初期化 NPZ
+    /// （観測ファイルが無ければ描画側が純 NPZ へフォールバック）。
     pub fn apply_plankton_preset(&mut self) {
         self.set_mode(ViewMode::Plankton);
         self.show_plankton_map = true;
+        self.plankton_map_volume = true;
         self.plankton_source = PlanktonSource::NpzAnchored;
         self.bio_enabled = true;
         if self.bio_time_scale < 1_000.0 {
             self.bio_time_scale = 20_000.0;
         }
-        self.apply_band_preset(BandPreset::Surface);
+        self.apply_band_preset(BandPreset::All);
+        // 鉛直断面で P の鉛直構造（亜表層極大・沈降）を見る。矢印は w。
+        self.section.enabled = true;
+        self.section.fill = true;
+        self.section.color = SectionColor::Plankton;
         self.panel_tab = PanelTab::Analysis;
     }
 
@@ -755,6 +777,7 @@ impl ViewState {
         self.salinity_gate_psu = 0.0;
         self.plankton_gate_mmol = 0.0;
         self.show_plankton_map = false;
+        self.plankton_map_volume = false;
         self.bathymetry.enabled = false;
         self.tracer_freeze = false;
         self.panel_tab = PanelTab::Observe;
@@ -904,8 +927,10 @@ pub struct PanelStats {
     pub hotspots: Vec<UpwellingHotspot>,
     /// 各モデル層の鉛直流統計（w(z) チャート用）。
     pub w_profile: Vec<LayerWStat>,
-    /// NPZ モデルの統計（表層 P・ブルーム面積率・総量・生物時間）。
+    /// NPZ モデルの統計（表層 P・ブルーム面積率・総量・生物時間・3D 診断）。
     pub bio: s_bio::BioStats,
+    /// 層ごとの生物プロファイル（P/D/N/Si の鉛直チャート用・約0.5秒ごと更新）。
+    pub bio_profile: Vec<s_bio::BioLayerStat>,
     /// 表層平均 P の時系列（スパークライン用・約0.5秒ごとに追記）。
     pub bio_history: Vec<f32>,
     /// 衛星クロロフィル観測のメタ情報（読み込めた場合のみ）。
@@ -1459,16 +1484,19 @@ mod tests {
     }
 
     #[test]
-    fn plankton_preset_configures_surface_observation() {
+    fn plankton_preset_configures_3d_observation() {
         let mut view = state();
         view.bio_time_scale = 0.0;
         view.apply_plankton_preset();
         assert_eq!(view.mode, ViewMode::Plankton);
         assert!(view.show_plankton_map);
+        assert!(view.plankton_map_volume, "preset uses the volume (all-layer) map");
         assert!(view.bio_enabled);
         assert!(view.bio_time_scale >= 1_000.0, "time acceleration must be restored");
-        assert_eq!(view.depth_band, (0.0, 200.0), "preset switches to the surface band");
+        assert_eq!(view.depth_band, (0.0, view.max_depth_m), "preset switches to the full-depth band");
         assert_eq!(view.plankton_source, PlanktonSource::NpzAnchored, "preset prefers the observation anchor");
+        assert!(view.section.enabled, "preset opens a vertical section");
+        assert_eq!(view.section.color, SectionColor::Plankton, "section background shows P");
     }
 
     #[test]
@@ -1734,7 +1762,7 @@ mod tests {
         assert!(view.show_plankton_map);
         assert!(view.bio_enabled);
         assert!(view.bio_river_nutrients, "施肥は自動でオン");
-        assert_eq!(view.depth_band, (0.0, 200.0));
+        assert_eq!(view.depth_band, (0.0, view.max_depth_m), "3D プリセットは全層バンド");
         assert_eq!(view.panel_tab, PanelTab::Analysis);
         assert!((view.display_lon.0 - 138.116).abs() < 1.0e-9);
         assert!((view.display_lon.1 - 138.476).abs() < 1.0e-9);

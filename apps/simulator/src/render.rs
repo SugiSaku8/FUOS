@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use s_field::Coordinates;
 use s_renderer::{
-    FlowDisplayOptions, GeoBounds, GeoConverter, GeoRegion, GpuFlowMesh, HeightMap, Renderer, TerrainMesh, TerrainVertex,
-    build_plankton_surface_vertices, build_section_fill_vertices, build_section_vertices,
+    FlowDisplayOptions, GeoBounds, GeoConverter, GeoRegion, GpuFlowMesh, HeightMap, Renderer, SectionColor, TerrainMesh, TerrainVertex,
+    build_plankton_surface_vertices, build_plankton_volume_vertices, build_section_fill_vertices,
+    build_section_scalar_fill_vertices, build_section_vertices,
     camera_controller::CameraController, contour::generate_bathymetry_contours_with_scale,
     flow::{FlowVertex},
+    flow_display::{detritus_color, nutrient_color, plankton_color, silicate_color},
     flow_generator::{FlowParticleSystem, Seafloor}, terrain::OceanSurfaceMesh,
     upwelling::{build_hotspot_vertices, find_hotspots_within, vertical_w_profile_within},
 };
@@ -32,6 +34,7 @@ use crate::{
     time_finder::TimeFinder,
     view_state::{
         ChlObservationInfo, PanelStats, PlanktonSource, Playback, RiverChannelInfo, RiverInfo,
+        SECTION_DETRITUS_REFERENCE_MMOL, SECTION_NUTRIENT_REFERENCE_MMOL, SECTION_SILICATE_REFERENCE_MMOL,
         SurfaceSalinityStats, TimelineInfo, ViewMode, ViewState,
         playback_after_seek, replay_particle_speed, resolve_seek_target,
     },
@@ -752,6 +755,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 bio.params.plume_turbidity = view.bio_plume_turbidity;
                 bio.params.diurnal_light = view.bio_diurnal_light;
                 bio.params.photoacclimation = view.bio_photoacclimation;
+                bio.params.benthic_return = view.bio_benthic_return;
                 if view.plankton_source != PlanktonSource::Observation
                     && view.bio_enabled
                     && view.playback.follows_live()
@@ -831,30 +835,85 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                 };
 
                 // 半透明 TriangleList オーバーレイ: 断面背景ヒートマップと
-                // 表層プランクトン P ヒートマップを同じバッファ・パスで描く。
+                // プランクトン P ヒートマップ（単一層 / ボリューム）を同じバッファ・パスで描く。
                 let mut fill_vertices = Vec::new();
                 if view.section.enabled && view.section.fill {
-                    fill_vertices.extend(build_section_fill_vertices(
-                        displayed_field.velocity(),
-                        temperature_slice,
-                        &converter,
-                        Some(&seafloor),
-                        config.grid.terrain_vertical_scale,
-                        displayed_time,
-                        &view.section_options(),
-                    ));
+                    let section_options = view.section_options();
+                    // 生物スカラー背景（P/D/N/Si）はモデル場を直接カーテン化。
+                    // 矢印は w（湧昇との対応）。それ以外は流速ベースの従来塗り。
+                    let bio_fill = match view.section.color {
+                        SectionColor::Plankton => {
+                            let r = view.plankton_reference_mmol.max(0.01);
+                            Some(build_section_scalar_fill_vertices(
+                                &plankton_field, &coordinates, &converter, Some(&seafloor),
+                                config.grid.terrain_vertical_scale, &section_options,
+                                move |v| plankton_color(v, r),
+                            ))
+                        }
+                        SectionColor::Detritus => Some(build_section_scalar_fill_vertices(
+                            &bio.d_f32(), &coordinates, &converter, Some(&seafloor),
+                            config.grid.terrain_vertical_scale, &section_options,
+                            |v| detritus_color(v, SECTION_DETRITUS_REFERENCE_MMOL),
+                        )),
+                        SectionColor::Nutrient => Some(build_section_scalar_fill_vertices(
+                            &bio.n_f32(), &coordinates, &converter, Some(&seafloor),
+                            config.grid.terrain_vertical_scale, &section_options,
+                            |v| nutrient_color(v, SECTION_NUTRIENT_REFERENCE_MMOL),
+                        )),
+                        SectionColor::Silicate => Some(build_section_scalar_fill_vertices(
+                            &bio.si_f32(), &coordinates, &converter, Some(&seafloor),
+                            config.grid.terrain_vertical_scale, &section_options,
+                            |v| silicate_color(v, SECTION_SILICATE_REFERENCE_MMOL),
+                        )),
+                        _ => None,
+                    };
+                    match bio_fill {
+                        Some(vertices) => fill_vertices.extend(vertices),
+                        None => fill_vertices.extend(build_section_fill_vertices(
+                            displayed_field.velocity(),
+                            temperature_slice,
+                            &converter,
+                            Some(&seafloor),
+                            config.grid.terrain_vertical_scale,
+                            displayed_time,
+                            &section_options,
+                        )),
+                    }
                 }
                 if view.show_plankton_map {
-                    fill_vertices.extend(build_plankton_surface_vertices(
-                        &plankton_field,
-                        &coordinates,
-                        &converter,
-                        Some(&seafloor),
-                        config.grid.terrain_vertical_scale,
-                        view.plankton_map_depth_m,
-                        view.region(),
-                        view.plankton_reference_mmol.max(0.01),
-                    ));
+                    let reference = view.plankton_reference_mmol.max(0.01);
+                    if view.plankton_map_volume {
+                        // ボリューム: 深度バンド内の全層カーテン。低濃度セルは
+                        // 描かない（ブルームだけが実際の深さに浮かぶ）。
+                        // 抽出しきい値があればそれを、なければ色基準の 8% を使う。
+                        let min_visible = if view.plankton_gate_mmol > 0.0 {
+                            view.plankton_gate_mmol
+                        } else {
+                            reference * 0.08
+                        };
+                        fill_vertices.extend(build_plankton_volume_vertices(
+                            &plankton_field,
+                            &coordinates,
+                            &converter,
+                            Some(&seafloor),
+                            config.grid.terrain_vertical_scale,
+                            view.depth_band,
+                            view.region(),
+                            reference,
+                            min_visible,
+                        ));
+                    } else {
+                        fill_vertices.extend(build_plankton_surface_vertices(
+                            &plankton_field,
+                            &coordinates,
+                            &converter,
+                            Some(&seafloor),
+                            config.grid.terrain_vertical_scale,
+                            view.plankton_map_depth_m,
+                            view.region(),
+                            reference,
+                        ));
+                    }
                 }
                 section_fill_arg = if fill_vertices.is_empty() {
                     None
@@ -950,6 +1009,7 @@ pub async fn run(config: Config, mut engine: SimulationEngine) -> Result<()> {
                     // NPZ 統計と表層平均 P の時系列（表示用の診断）。
                     // 生物時間が進むライブ中だけ記録する（停止・再生中は凍結）。
                     stats.bio = bio.stats();
+                    stats.bio_profile = bio.layer_profile();
                     if view.playback.follows_live() {
                         stats.bio_history.push(stats.bio.surface_mean_p);
                         if stats.bio_history.len() > 240 {
